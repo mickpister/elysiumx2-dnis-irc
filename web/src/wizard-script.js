@@ -18,14 +18,21 @@ import crypto from "node:crypto";
 
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
-function base58Encode(bytes) {
-  let n = BigInt("0x" + Buffer.from(bytes).toString("hex"));
+/**
+ * Standard Bitcoin Base58 encoding, byte-identical to Rust's bs58::encode:
+ * every leading 0x00 byte is preserved as a leading '1' character.
+ */
+export function base58Encode(bytes) {
+  const buf = Buffer.from(bytes);
+  let leadingZeros = 0;
+  while (leadingZeros < buf.length && buf[leadingZeros] === 0) leadingZeros++;
+  let n = buf.length ? BigInt("0x" + buf.toString("hex")) : 0n;
   let out = "";
   while (n > 0n) {
     out = BASE58_ALPHABET[Number(n % 58n)] + out;
     n /= 58n;
   }
-  return out;
+  return "1".repeat(leadingZeros) + out;
 }
 
 /**
@@ -216,11 +223,83 @@ function manifestLines(n) {
     '  "purpose": "isolated container earmarked exclusively for IRC chats",',
     '  "label": "' + n.label + '",',
     '  "hostAddress": "' + n.hostAddress + '",',
+    '  "networkIntegrationId": "' + n.hostAddress + '",',
+    '  "service": "irc",',
+    '  "protocol": "elysium-irc",',
+    '  "busyboxRoot": "busybox-root/",',
+    '  "isolatedFrom": "~/.elysiumx2-dnis/<label> (Linux/web DNIS container: separate filesystem, keys, memory and privileges)",',
+    '  "dnisRouter": "http://127.0.0.1:17777/api/register-service",',
     '  "port": ' + n.port + ",",
     '  "autoRecovery": ' + (n.autoRecovery ? "true" : "false") + ",",
     '  "soleAdmin": "SOLE_ROOT_CERT_HOST_ONLY:NO_SUBORDINATE_ADMINS"',
     "}"
   ];
+}
+
+function unixBusyboxEnv(n) {
+  const platform = n.platform;
+  const lines = [];
+  const install =
+    platform === "termux" ? 'command -v busybox >/dev/null 2>&1 || pkg install -y busybox || true'
+    : platform === "ish" ? 'command -v busybox >/dev/null 2>&1 || apk add --no-cache busybox || true'
+    : platform === "macos" ? 'command -v busybox >/dev/null 2>&1 || brew install busybox >/dev/null 2>&1 || true'
+    : 'command -v busybox >/dev/null 2>&1 || sudo apt-get install -y busybox || true';
+  lines.push(
+    'step "1b/8 Setting up the IRC container\'s own isolated BusyBox environment at $BUSYBOX_ROOT"',
+    'mkdir -p "$BUSYBOX_ROOT/bin" "$BUSYBOX_ROOT/sbin" "$BUSYBOX_ROOT/usr/bin" "$BUSYBOX_ROOT/tmp" "$BUSYBOX_ROOT/etc" "$BUSYBOX_ROOT/home/irc"',
+    'chmod 700 "$BUSYBOX_ROOT"',
+    install,
+    'BUSYBOX_SRC="$(command -v busybox 2>/dev/null || true)"',
+    'if [ -z "$BUSYBOX_SRC" ] && [ -x /bin/busybox ]; then BUSYBOX_SRC=/bin/busybox; fi',
+    'if [ -n "$BUSYBOX_SRC" ]; then',
+    '  cp -f "$BUSYBOX_SRC" "$BUSYBOX_ROOT/bin/busybox"',
+    '  chmod 700 "$BUSYBOX_ROOT/bin/busybox"',
+    '  for applet in $("$BUSYBOX_ROOT/bin/busybox" --list 2>/dev/null); do',
+    '    case "$applet" in busybox|"") ;; *) ln -sf busybox "$BUSYBOX_ROOT/bin/$applet" ;; esac',
+    '  done',
+    '  BUSYBOX_MODE="busybox"',
+    '  echo "BusyBox installed into the IRC container: $BUSYBOX_ROOT/bin/busybox ($("$BUSYBOX_ROOT/bin/busybox" | head -n 1))"'
+  );
+  if (platform === "macos") {
+    lines.push(
+      'elif command -v sandbox-exec >/dev/null 2>&1; then',
+      '  BUSYBOX_MODE="macos-sandbox-fallback"',
+      '  echo "BusyBox is not installed on this Mac: using the native macOS sandbox-exec launch sandbox for the IRC container instead (install BusyBox with: brew install busybox)."'
+    );
+  }
+  lines.push(
+    'else',
+    '  BUSYBOX_MODE="native-fallback"',
+    '  echo "BusyBox is not available: the IRC container runs in its own isolated directory sandbox (native fallback)."',
+    'fi'
+  );
+  if (platform === "macos") {
+    lines.push(
+      '# Native macOS launch sandbox profile: the IRC daemon may only write inside its own IRC container.',
+      'cat > "$CONTAINER_ROOT/irc-sandbox.sb" <<\'ELYSIUM_IRC_SB\'',
+      '(version 1)',
+      '(allow default)',
+      '(deny file-write*)',
+      '(allow file-write* (subpath (param "IRC_ROOT")))',
+      '(allow file-write* (literal "/dev/null") (literal "/dev/tty") (literal "/dev/stdout") (literal "/dev/stderr"))',
+      'ELYSIUM_IRC_SB'
+    );
+  }
+  lines.push(
+    'cat > "$BUSYBOX_ROOT/etc/irc-container-env" <<EOF',
+    '# IRC-specific BusyBox container environment (separate from the Linux/web DNIS container)',
+    'IRC_CONTAINER_ROOT=$CONTAINER_ROOT',
+    'IRC_NETWORK_INTEGRATION_ID=' + n.hostAddress,
+    'IRC_SERVICE=irc',
+    'IRC_PROTOCOL=elysium-irc',
+    'BUSYBOX_MODE=$BUSYBOX_MODE',
+    'HOME=$BUSYBOX_ROOT/home/irc',
+    'TMPDIR=$BUSYBOX_ROOT/tmp',
+    'EOF',
+    'chmod 600 "$BUSYBOX_ROOT/etc/irc-container-env"',
+    ''
+  );
+  return lines;
 }
 
 function unixScript(n) {
@@ -259,6 +338,9 @@ function unixScript(n) {
     'step "1/8 Creating the isolated IRC container root at $CONTAINER_ROOT"',
     'mkdir -p "$REPO_DIR" "$KEYS_DIR" "$DATA_DIR" "$LOG_DIR" "$RUN_DIR"',
     'chmod 700 "$CONTAINER_ROOT" "$KEYS_DIR" "$DATA_DIR"',
+    'BUSYBOX_ROOT="$CONTAINER_ROOT/busybox-root"',
+    "",
+    ...unixBusyboxEnv(n),
     "cat > \"$CONTAINER_ROOT/container.json\" <<'" + HEREDOC_MARK + "'",
     ...manifestLines(n),
     HEREDOC_MARK,
@@ -309,7 +391,17 @@ function unixScript(n) {
     'export DNIS_IRC_KEYS_DIR="$CONTAINER_ROOT/keys"',
     'export DNIS_IRC_AUTO_RECOVERY="' + (n.autoRecovery ? "1" : "0") + '"',
     'export DNIS_IRC_CORE_BIN="$CONTAINER_ROOT/repo/rust-core/target/release/dnis-irc-core"',
+    'export DNIS_IRC_BUSYBOX_ROOT="$CONTAINER_ROOT/busybox-root"',
+    'export DNIS_ROUTER_URL="@@ROUTERDEFAULT@@"',
+    "# Run inside this IRC container's own BusyBox environment (isolated from the Linux/web DNIS container).",
+    'if [ -x "$DNIS_IRC_BUSYBOX_ROOT/bin/busybox" ]; then',
+    '  export PATH="$DNIS_IRC_BUSYBOX_ROOT/bin:$PATH"',
+    '  export TMPDIR="$DNIS_IRC_BUSYBOX_ROOT/tmp"',
+    'fi',
     'cd "$CONTAINER_ROOT/repo"',
+    'if [ ! -x "$DNIS_IRC_BUSYBOX_ROOT/bin/busybox" ] && command -v sandbox-exec >/dev/null 2>&1 && [ -f "$CONTAINER_ROOT/irc-sandbox.sb" ]; then',
+    '  exec sandbox-exec -D IRC_ROOT="$CONTAINER_ROOT" -f "$CONTAINER_ROOT/irc-sandbox.sb" node web/src/cli.js "$@"',
+    'fi',
     'exec node web/src/cli.js "$@"',
     HEREDOC_MARK,
     'chmod 700 "$CONTAINER_ROOT/start-irc.sh"',
@@ -351,7 +443,9 @@ function unixScript(n) {
     'echo "Start later with       : sh $CONTAINER_ROOT/start-irc.sh"',
     ""
   );
-  return lines.join("\n").replace("@@PORTDEFAULT@@", "$" + "{PORT:-" + n.port + "}");
+  return lines.join("\n")
+    .replace("@@PORTDEFAULT@@", "$" + "{PORT:-" + n.port + "}")
+    .replace("@@ROUTERDEFAULT@@", "$" + "{DNIS_ROUTER_URL:-http://127.0.0.1:17777}");
 }
 
 function psHereString(target, body) {
@@ -391,7 +485,29 @@ function psScript(n) {
     ...manifestLines(n),
     "'@",
     '$manifest | Set-Content -LiteralPath (Join-Path $ContainerRoot "container.json") -Encoding ascii',
-    "",
+    "",    "",
+    'Step "1b/8 Setting up the IRC container\'s own isolated BusyBox environment"',
+    '$BusyboxRoot = Join-Path $ContainerRoot "busybox-root"',
+    'foreach ($d in @("bin", "tmp", "etc", "home\\irc")) { New-Item -ItemType Directory -Force -Path (Join-Path $BusyboxRoot $d) | Out-Null }',
+    '$BusyboxMode = "native-fallback"',
+    '$bb = Get-Command busybox.exe -ErrorAction SilentlyContinue',
+    'if (-not $bb) { $bb = Get-Command busybox -ErrorAction SilentlyContinue }',
+    'if ($bb) {',
+    '  Copy-Item -LiteralPath $bb.Source -Destination (Join-Path $BusyboxRoot "bin\\busybox.exe") -Force',
+    '  $BusyboxMode = "busybox"',
+    '  Write-Host "BusyBox installed into the IRC container: $BusyboxRoot\\bin\\busybox.exe"',
+    '}',
+    'if ($BusyboxMode -eq "native-fallback") { Write-Host "BusyBox is not available on this Windows host: the IRC container runs in its own isolated directory sandbox (native fallback). For BusyBox isolation use the WSL2 wizard." }',
+    '$bbEnv = @"',
+    '# IRC-specific BusyBox container environment (separate from the Linux/web DNIS container)',
+    'IRC_CONTAINER_ROOT=$ContainerRoot',
+    ('IRC_NETWORK_INTEGRATION_ID=' + n.hostAddress),
+    'IRC_SERVICE=irc',
+    'IRC_PROTOCOL=elysium-irc',
+    'BUSYBOX_MODE=$BusyboxMode',
+    '"@',
+    '$bbEnv | Set-Content -LiteralPath (Join-Path $BusyboxRoot "etc\\irc-container-env") -Encoding ascii',
+
     'Step "2/8 Installing dependencies (git, nodejs, Rust/cargo)"',
     "function Has([string]$c) { return [bool](Get-Command $c -ErrorAction SilentlyContinue) }",
     'if (Has "winget") {',
@@ -445,6 +561,8 @@ function psScript(n) {
     '$env:DNIS_IRC_KEYS_DIR = Join-Path $ContainerRoot "keys"',
     '$env:DNIS_IRC_AUTO_RECOVERY = "' + (n.autoRecovery ? "1" : "0") + '"',
     '$env:DNIS_IRC_CORE_BIN = Join-Path $ContainerRoot "repo\\rust-core\\target\\release\\dnis-irc-core.exe"',
+    '$env:DNIS_IRC_BUSYBOX_ROOT = Join-Path $ContainerRoot "busybox-root"',
+    'if (-not $env:DNIS_ROUTER_URL) { $env:DNIS_ROUTER_URL = "http://127.0.0.1:17777" }',
     'Set-Location (Join-Path $ContainerRoot "repo")',
     "node web/src/cli.js",
     "'@",
@@ -490,6 +608,7 @@ export function ircContainerLayout(label, platform = "termux") {
     { item: "root-certificate", path: j("keys", "host_root_cert.pem"), permissions: win ? "icacls: current user only" : "chmod 600", purpose: "Host root certificate of the sole IRC admin." },
     { item: "root-private-key", path: j("keys", "host_root_private_key.pem"), permissions: win ? "icacls: current user only" : "chmod 600", purpose: "Host root private key (never leaves the container sandbox)." },
     { item: "container-data", path: j("data") + sep, permissions: lock, purpose: "Core root identity (host_root_identity.json), signed chat-recovery.json, and optional Auto-Recovery chat-snapshot.json." },
+    { item: "busybox-root", path: j("busybox-root") + sep, permissions: win ? "icacls: current user only" : "chmod 700", purpose: "The IRC container's own isolated BusyBox-backed environment (BusyBox binary + applets, IRC-specific environment file), separate from the Linux/web DNIS container." },
     { item: "launcher", path: j(win ? "start-irc.ps1" : "start-irc.sh"), permissions: win ? "user" : "chmod 700", purpose: "Starts the prepackaged IRC service inside the container on 127.0.0.1:<port>." }
   ];
 }

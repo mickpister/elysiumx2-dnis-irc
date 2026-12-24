@@ -37,9 +37,15 @@ function rootPrivateKeyFromState(dataDir) {
 
 async function hostLoginLocal(baseUrl) {
   const ch = await (await fetch(baseUrl + "/api/host/challenge")).json();
-  const r = await post(baseUrl + "/api/host/auth", { challenge: ch.challenge, use_local_root_key: true });
+  const r = await post(baseUrl + "/api/host/auth", { challenge: ch.challenge, use_local_root_key: true }, { "X-Local-Auto-Sign-Token": await localToken(baseUrl) });
   assert.equal(r.status, 200, JSON.stringify(r.data));
   return { "X-Host-Session": r.data.host_session };
+}
+
+
+async function localToken(baseUrl) {
+  const r = await fetch(baseUrl + "/api/host/local-auto-sign-token");
+  return (await r.json()).local_auto_sign_token;
 }
 
 test("wizard keys/ PEM becomes the core identity; launchers pass DNIS_IRC_KEYS_DIR; derived hostAddress is canonical", async () => {

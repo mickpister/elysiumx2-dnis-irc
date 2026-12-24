@@ -5,6 +5,12 @@ import path from "node:path";
 import test from "node:test";
 import { createIrcServer } from "../src/server.js";
 
+
+async function localToken(baseUrl) {
+  const r = await fetch(baseUrl + "/api/host/local-auto-sign-token");
+  return (await r.json()).local_auto_sign_token;
+}
+
 test("live Rust core + Node.js end-to-end messaging, hyperlinks, emojis, reactions, and sole-admin enforcement", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dnis-irc-e2e-"));
   const instance = createIrcServer({
@@ -98,7 +104,7 @@ test("live Rust core + Node.js end-to-end messaging, hyperlinks, emojis, reactio
     assert.equal(chData.ttl_ms, 60000);
     const goodAuth = await fetch(baseUrl + "/api/host/auth", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-Local-Auto-Sign-Token": await localToken(baseUrl) },
       body: JSON.stringify({ challenge: chData.challenge, use_local_root_key: true })
     });
     assert.equal(goodAuth.status, 200);

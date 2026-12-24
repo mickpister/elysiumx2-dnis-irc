@@ -30,6 +30,10 @@ pub struct SnapshotState {
     pub banned_nicks: BTreeSet<String>,
     pub muted_nicks: BTreeSet<String>,
     pub message_seq: u64,
+    /// Session-shared files (volatile RAM) preserved by the sole host's save.
+    /// Omitted when empty so snapshots without files serialize exactly as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<crate::files::SnapshotFile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -248,7 +252,10 @@ pub fn verify_signed_snapshot(
         return Err("Chat snapshot payload digest mismatch (tampered)".to_string());
     }
     verify_ed25519_signature(host_pubkey, &payload, &snap.signature_hex)
-        .map_err(|e| format!("Chat snapshot signature rejected: {}", e))
+        .map_err(|e| format!("Chat snapshot signature rejected: {}", e))?;
+    crate::files::restore_snapshot_files(&snap.state.files)
+        .map_err(|e| format!("Chat snapshot shared files rejected: {}", e))?;
+    Ok(())
 }
 
 pub fn read_and_verify_snapshot(
@@ -406,6 +413,7 @@ pub fn export_chat(
     muted: &BTreeSet<String>,
     auto_recovery: bool,
     format: &str,
+    files: &[crate::files::StoredFile],
 ) -> Result<ChatExport, EngineError> {
     let fmt = normalize_export_format(format)?;
     let exported_at_ms = now_ms();
@@ -451,6 +459,18 @@ pub fn export_chat(
                 "banned_nicks": banned,
                 "muted_nicks": muted,
                 "channels": chans,
+                "shared_file_count": files.len(),
+                "shared_files": files.iter().map(|f| serde_json::json!({
+                    "id": f.meta.id,
+                    "filename": f.meta.filename,
+                    "mime_type": f.meta.mime_type,
+                    "size": f.meta.size,
+                    "sha256": f.meta.sha256,
+                    "uploader": f.meta.uploader,
+                    "channel": f.meta.channel,
+                    "uploaded_at_ms": f.meta.uploaded_at_ms,
+                    "data_base64": crate::files::encode_base64(&f.data),
+                })).collect::<Vec<_>>(),
             });
             (
                 serde_json::to_string_pretty(&doc).unwrap_or_default(),
@@ -474,6 +494,15 @@ pub fn export_chat(
                     s.push_str(&format_line(m, false));
                 }
             }
+            if !files.is_empty() {
+                s.push_str(&format!("\n=== Shared files ({}) ===\n", files.len()));
+                for f in files {
+                    s.push_str(&format!(
+                        "- {} ({} bytes, {}, {}, uploaded by {} in {}) sha256={}",
+                        f.meta.filename, f.meta.size, f.meta.mime_type, f.meta.id, f.meta.uploader, f.meta.channel, f.meta.sha256
+                    ));
+                }
+            }
             (s, "text/plain; charset=utf-8", "txt")
         }
         _ => {
@@ -490,6 +519,15 @@ pub fn export_chat(
                 s.push_str(&format!("\n## {}\n\n> {}\n\n", c.name, c.topic));
                 for m in &c.messages {
                     s.push_str(&format_line(m, true));
+                }
+            }
+            if !files.is_empty() {
+                s.push_str(&format!("\n## Shared files ({})\n\n", files.len()));
+                for f in files {
+                    s.push_str(&format!(
+                        "- **{}** ({} bytes, {}, uploaded by {} in {}) `sha256={}`\n",
+                        f.meta.filename, f.meta.size, f.meta.mime_type, f.meta.uploader, f.meta.channel, f.meta.sha256
+                    ));
                 }
             }
             (s, "text/markdown; charset=utf-8", "md")

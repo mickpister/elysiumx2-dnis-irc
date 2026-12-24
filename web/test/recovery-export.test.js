@@ -9,11 +9,17 @@ async function hostLogin(baseUrl) {
   const ch = await (await fetch(baseUrl + "/api/host/challenge")).json();
   const r = await fetch(baseUrl + "/api/host/auth", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-Local-Auto-Sign-Token": await localToken(baseUrl) },
     body: JSON.stringify({ challenge: ch.challenge, use_local_root_key: true })
   });
   assert.equal(r.status, 200);
   return (await r.json()).host_session;
+}
+
+
+async function localToken(baseUrl) {
+  const r = await fetch(baseUrl + "/api/host/local-auto-sign-token");
+  return (await r.json()).local_auto_sign_token;
 }
 
 test("host-only Chat History & Recovery: export json/txt/md, Auto-Recovery toggle, snapshot reload, non-admin rejection", async () => {

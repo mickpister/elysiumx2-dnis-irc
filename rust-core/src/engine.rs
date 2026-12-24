@@ -130,6 +130,9 @@ pub struct ChatMessage {
     pub reactions: BTreeMap<String, Vec<String>>,
     pub garlic_frame_id: String,
     pub deleted: bool,
+    /// Present when this chat message is a session file-share card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<crate::files::SharedFileMeta>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,6 +237,10 @@ pub struct IrcEngine {
     keys_dir: Option<String>,
     container_label: Option<String>,
     container_port: Option<u64>,
+    /// Fresh random hash of this live IRC session (changes on every core start).
+    live_session_id: String,
+    /// Session-scoped shared files, strictly volatile RAM.
+    shared_files: Vec<crate::files::StoredFile>,
 }
 
 pub const HOST_CHALLENGE_TTL_MS: u64 = 60_000;
@@ -305,6 +312,8 @@ impl IrcEngine {
             keys_dir: None,
             container_label: None,
             container_port: None,
+            live_session_id: crate::files::new_live_session_id(),
+            shared_files: Vec::new(),
         };
         engine.init_recovery();
         engine
@@ -636,6 +645,7 @@ impl IrcEngine {
             reactions: BTreeMap::new(),
             garlic_frame_id: frame.frame_id.clone(),
             deleted: false,
+            file: None,
         };
 
         let ch = self.channels.get_mut(&channel_name).unwrap();
@@ -942,6 +952,7 @@ impl IrcEngine {
             banned_nicks: self.banned_nicks.clone(),
             muted_nicks: self.muted_nicks.clone(),
             message_seq: self.message_seq,
+            files: crate::files::to_snapshot_files(&self.shared_files),
         }
     }
 
@@ -996,6 +1007,9 @@ impl IrcEngine {
                 self.banned_nicks = st.banned_nicks;
                 self.muted_nicks = st.muted_nicks;
                 self.message_seq = st.message_seq;
+                if let Ok(files) = crate::files::restore_snapshot_files(&st.files) {
+                    self.shared_files = files;
+                }
                 self.restored_from_snapshot = true;
                 self.restored_message_count = self.message_count();
             }
@@ -1161,6 +1175,10 @@ impl IrcEngine {
         self.banned_nicks = st.banned_nicks;
         self.muted_nicks = st.muted_nicks;
         self.message_seq = st.message_seq;
+        // Snapshot integrity (incl. each file's SHA-256) was verified before applying.
+        if let Ok(files) = crate::files::restore_snapshot_files(&st.files) {
+            self.shared_files = files;
+        }
         self.restored_from_snapshot = true;
         self.restored_message_count = self.message_count();
     }
@@ -1214,6 +1232,103 @@ impl IrcEngine {
         Ok((existed, self.recovery_status()))
     }
 
+
+    pub fn live_session_id(&self) -> &str {
+        &self.live_session_id
+    }
+
+    pub fn shared_files_total_bytes(&self) -> usize {
+        self.shared_files.iter().map(|f| f.data.len()).sum()
+    }
+
+    /// Upload a session-scoped shared file (max 10 MiB) into volatile RAM and post
+    /// a file-share card message into the channel. Ban/mute/topic rules of
+    /// send_message apply; on any failure nothing is stored.
+    pub fn share_file(
+        &mut self,
+        raw_channel: &str,
+        raw_sender: &str,
+        raw_filename: &str,
+        raw_mime: &str,
+        data_base64: &str,
+        as_verified_host: bool,
+    ) -> Result<(crate::files::SharedFileMeta, ChatMessage, GarlicFrame), EngineError> {
+        use crate::files::*;
+        // base64 expands by 4/3; reject obviously oversized payloads before decoding.
+        if data_base64.len() > (MAX_FILE_BYTES / 3 + 1) * 4 + 4 {
+            return Err(EngineError::new("FILE_TOO_LARGE", "Shared files are limited to 10 MB per file"));
+        }
+        let data = decode_base64(data_base64)
+            .map_err(|e| EngineError::new("INVALID_FILE_DATA", e))?;
+        if data.len() > MAX_FILE_BYTES {
+            return Err(EngineError::new("FILE_TOO_LARGE", "Shared files are limited to 10 MB per file"));
+        }
+        if self.shared_files.len() >= MAX_SESSION_FILES {
+            return Err(EngineError::new("SESSION_FILE_LIMIT", "This live IRC session already holds the maximum number of shared files"));
+        }
+        if self.shared_files_total_bytes() + data.len() > MAX_SESSION_FILE_BYTES {
+            return Err(EngineError::new(
+                "SESSION_STORAGE_FULL",
+                "This live IRC session reached its 100 MB shared-file memory cap",
+            ));
+        }
+        let filename = sanitize_filename(raw_filename);
+        let mime_type = sanitize_mime(raw_mime);
+        let channel_name = sanitize_channel_name(raw_channel)?;
+        let sender = sanitize_nick(raw_sender)?;
+        let body = format!("📎 shared file: {} ({} bytes)", filename, data.len());
+        let (mut msg, frame) = self.send_message(&channel_name, &sender, &body, as_verified_host)?;
+        let meta = SharedFileMeta {
+            id: new_file_id(),
+            filename,
+            mime_type,
+            size: data.len(),
+            sha256: sha256_hex(&data),
+            uploader: msg.sender.clone(),
+            is_host_root_admin: msg.is_host_root_admin,
+            channel: msg.channel.clone(),
+            uploaded_at_ms: msg.timestamp_ms,
+            live_session_id: self.live_session_id.clone(),
+        };
+        if let Some(ch) = self.channels.get_mut(&msg.channel) {
+            if let Some(stored) = ch.messages.iter_mut().find(|m| m.id == msg.id) {
+                stored.file = Some(meta.clone());
+            }
+        }
+        msg.file = Some(meta.clone());
+        self.shared_files.push(StoredFile { meta: meta.clone(), data });
+        let _ = self.save_state();
+        Ok((meta, msg, frame))
+    }
+
+    pub fn list_shared_files(&self, channel: Option<&str>) -> serde_json::Value {
+        let filter = channel.and_then(|c| sanitize_channel_name(c).ok());
+        let files: Vec<&crate::files::SharedFileMeta> = self
+            .shared_files
+            .iter()
+            .map(|f| &f.meta)
+            .filter(|m| filter.as_ref().map(|c| &m.channel == c).unwrap_or(true))
+            .collect();
+        serde_json::json!({
+            "live_session_id": self.live_session_id,
+            "files": files,
+            "file_count": files.len(),
+            "total_bytes": self.shared_files_total_bytes(),
+            "max_file_bytes": crate::files::MAX_FILE_BYTES,
+            "max_session_file_bytes": crate::files::MAX_SESSION_FILE_BYTES,
+            "storage": "volatile-ram-live-session",
+        })
+    }
+
+    pub fn get_shared_file(&self, id: &str) -> Result<(crate::files::SharedFileMeta, String), EngineError> {
+        let id = id.trim().to_ascii_lowercase();
+        self.shared_files
+            .iter()
+            .find(|f| f.meta.id == id)
+            .map(|f| (f.meta.clone(), crate::files::encode_base64(&f.data)))
+            .ok_or_else(|| EngineError::new("FILE_NOT_FOUND", "Shared file not found in this live IRC session (it may have been lost when the session ended without a host save)"))
+    }
+
     pub fn export_chat(&self, format: &str) -> Result<crate::snapshot::ChatExport, EngineError> {
         crate::snapshot::export_chat(
             &self.identity.certificate,
@@ -1223,6 +1338,7 @@ impl IrcEngine {
             &self.muted_nicks,
             self.auto_recovery,
             format,
+            &self.shared_files,
         )
     }
 }

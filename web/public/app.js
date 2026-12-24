@@ -103,6 +103,88 @@ function renderUsers() {
   }
 }
 
+
+function formatBytes(n) {
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+  return (n / (1024 * 1024)).toFixed(2) + " MB";
+}
+
+// Clickable download card for a session-shared file. Downloads go through fetch
+// with the chat/host session headers and are saved as attachments (never inline).
+function renderFileCard(file) {
+  const cardEl = document.createElement("div");
+  cardEl.className = "file-card";
+  const icon = document.createElement("span");
+  icon.className = "file-card-icon";
+  icon.textContent = "📎";
+  const info = document.createElement("div");
+  info.className = "file-card-info";
+  const name = document.createElement("div");
+  name.className = "file-card-name";
+  name.textContent = file.filename;
+  const meta = document.createElement("div");
+  meta.className = "file-card-meta";
+  meta.textContent = formatBytes(file.size) + " · " + file.mime_type + " · SHA-256 " + String(file.sha256).slice(0, 16) + "…";
+  meta.title = "SHA-256 " + file.sha256;
+  info.append(name, meta);
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "btn btn-outline btn-sm file-card-download";
+  btn.textContent = "⬇ Download";
+  btn.addEventListener("click", () => downloadSharedFile(file));
+  cardEl.append(icon, info, btn);
+  return cardEl;
+}
+
+async function downloadSharedFile(file) {
+  try {
+    const res = await fetch("/api/files/" + encodeURIComponent(file.id), { headers: headers() });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.message || "Download failed (" + res.status + ")");
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = file.filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+const MAX_SHARED_FILE_BYTES = 10 * 1024 * 1024;
+
+async function uploadSharedFile(file) {
+  if (!file) return;
+  if (file.size > MAX_SHARED_FILE_BYTES) {
+    showToast("Files are limited to 10 MB per file.", true);
+    return;
+  }
+  if (!state.chatSession && !state.hostSession) {
+    showToast("Join the chat with a nickname before sharing files.", true);
+    return;
+  }
+  try {
+    const h = headers({
+      "Content-Type": file.type || "application/octet-stream",
+      "X-File-Name": encodeURIComponent(file.name),
+      "X-Channel": encodeURIComponent(state.activeChannel)
+    });
+    const res = await fetch("/api/files", { method: "POST", headers: h, body: file });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.message || "Upload failed (" + res.status + ")");
+    showToast("📎 Shared " + data.file.filename + " (" + formatBytes(data.file.size) + ") — kept only for this live session unless the host saves a snapshot");
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
 function renderMessages() {
   const feed = $("message-feed");
   feed.innerHTML = "";
@@ -139,6 +221,10 @@ function renderMessages() {
     // Server already sanitized & escaped all HTML and auto-linked safe schemes only
     body.innerHTML = msg.html || "";
     card.appendChild(body);
+
+    if (msg.file && !msg.deleted) {
+      card.appendChild(renderFileCard(msg.file));
+    }
 
     if (Array.isArray(msg.links) && msg.links.length > 0 && !msg.deleted) {
       const cards = document.createElement("div");
@@ -437,6 +523,13 @@ function setupEventListeners() {
   });
 
   // Host Root Auth Modal (root-certificate challenge-response)
+  $("file-share-btn").addEventListener("click", () => $("file-share-input").click());
+  $("file-share-input").addEventListener("change", async (e) => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = "";
+    await uploadSharedFile(f);
+  });
+
   $("host-auth-btn").addEventListener("click", () => {
     $("host-modal").classList.remove("hidden");
     $("host-signature-input").focus();
@@ -448,10 +541,18 @@ function setupEventListeners() {
       const ch = await api("/api/host/challenge");
       $("host-challenge-preview").textContent = "Challenge nonce: " + ch.challenge;
       const sig = $("host-signature-input").value.trim();
-      const payload = sig
-        ? { challenge: ch.challenge, signature_hex: sig }
-        : { challenge: ch.challenge, use_local_root_key: true };
-      const res = await api("/api/host/auth", { method: "POST", body: JSON.stringify(payload) });
+      let payload;
+      let extraHeaders = {};
+      if (sig) {
+        payload = { challenge: ch.challenge, signature_hex: sig };
+      } else {
+        // Local-only helper: fetch the per-boot local auto-sign token (served only to
+        // same-origin loopback UI requests) and present it with the signing request.
+        const tok = await api("/api/host/local-auto-sign-token");
+        extraHeaders = { "X-Local-Auto-Sign-Token": tok.local_auto_sign_token };
+        payload = { challenge: ch.challenge, use_local_root_key: true };
+      }
+      const res = await api("/api/host/auth", { method: "POST", body: JSON.stringify(payload), headers: extraHeaders });
       state.hostSession = res.host_session;
       state.nick = res.host_nick;
       $("nick-input").value = res.host_nick;
@@ -707,6 +808,13 @@ function connectSse() {
       renderMessages();
     }
     refreshChannels();
+  });
+  es.addEventListener("file_share", (e) => {
+    let data = {};
+    try { data = JSON.parse(e.data); } catch {}
+    if (data.file && data.message && data.message.sender !== state.nick) {
+      showToast("📎 " + data.message.sender + " shared " + data.file.filename + " in " + data.file.channel);
+    }
   });
   es.addEventListener("reaction", (e) => {
     const { message } = JSON.parse(e.data);

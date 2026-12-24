@@ -62,7 +62,9 @@ for (const platform of ["termux", "ish", "macos", "windows-ps", "windows-wsl"]) 
     if (platform === "ish") assert.ok(s.includes("apk add"));
     if (platform === "macos") assert.ok(s.includes("brew install"));
     if (platform === "windows-wsl") assert.ok(s.includes("apt-get install"));
-    assert.equal(r.containerLayout.length, 6);
+    assert.equal(r.containerLayout.length, 7);
+    assert.ok(r.containerLayout.some((e) => e.item === "busybox-root"));
+    assert.ok(s.includes("busybox-root"));
   });
 }
 

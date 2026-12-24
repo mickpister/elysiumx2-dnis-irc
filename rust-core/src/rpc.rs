@@ -207,6 +207,37 @@ pub fn handle_rpc_request(engine: &mut IrcEngine, req: RpcRequest) -> RpcRespons
                 Err(e) => RpcResponse::err(id, e),
             }
         }
+        "share_file" => {
+            let p = |k: &str| req.params.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let channel = {
+                let c = p("channel");
+                if c.is_empty() { "#general".to_string() } else { c }
+            };
+            let sender = p("sender");
+            let filename = p("filename");
+            let mime = p("mime_type");
+            let data = p("data_base64");
+            let as_host = req.params.get("as_verified_host").and_then(|v| v.as_bool()).unwrap_or(false);
+            match engine.share_file(&channel, &sender, &filename, &mime, &data, as_host) {
+                Ok((file, message, frame)) => RpcResponse::ok(id, json!({ "file": file, "message": message, "garlic_frame": frame })),
+                Err(e) => RpcResponse::err(id, e),
+            }
+        }
+        "list_files" => {
+            let channel = req.params.get("channel").and_then(|v| v.as_str());
+            RpcResponse::ok(id, engine.list_shared_files(channel))
+        }
+        "get_file" => {
+            let fid = req.params.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            match engine.get_shared_file(fid) {
+                Ok((meta, data_base64)) => RpcResponse::ok(id, json!({
+                    "file": meta,
+                    "data_base64": data_base64,
+                    "content_disposition": crate::files::content_disposition_attachment(&meta.filename),
+                })),
+                Err(e) => RpcResponse::err(id, e),
+            }
+        }
         "get_recovery_status" => RpcResponse::ok(id, json!(engine.recovery_status())),
         "set_auto_recovery" => {
             let Some(enabled) = req.params.get("enabled").and_then(|v| v.as_bool()) else {

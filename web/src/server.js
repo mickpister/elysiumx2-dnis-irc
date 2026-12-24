@@ -103,12 +103,60 @@ function mapErrorStatus(err) {
         return 500;
       case "CHANNEL_NOT_FOUND":
       case "MESSAGE_NOT_FOUND":
+      case "FILE_NOT_FOUND":
         return 404;
+      case "FILE_TOO_LARGE":
+        return 413;
+      case "SESSION_STORAGE_FULL":
+      case "SESSION_FILE_LIMIT":
+        return 507;
       default:
         return 400;
     }
   }
   return 500;
+}
+
+
+export const MAX_SHARED_FILE_BYTES = 10 * 1024 * 1024;
+const LOCAL_TOKEN_HEADER = "x-local-auto-sign-token";
+const LOCAL_TOKEN_FILE = ".local-auto-sign-token";
+
+function readBinaryBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const declared = Number(req.headers["content-length"]);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      reject(Object.assign(new Error("Shared files are limited to 10 MB per file"), { statusCode: 413, code: "FILE_TOO_LARGE" }));
+      req.resume();
+      return;
+    }
+    let size = 0;
+    const chunks = [];
+    let rejected = false;
+    req.on("data", (chunk) => {
+      if (rejected) return;
+      size += chunk.length;
+      if (size > maxBytes) {
+        rejected = true;
+        reject(Object.assign(new Error("Shared files are limited to 10 MB per file"), { statusCode: 413, code: "FILE_TOO_LARGE" }));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (!rejected) resolve(Buffer.concat(chunks));
+    });
+    req.on("error", reject);
+  });
+}
+
+function decodeHeaderValue(v) {
+  if (typeof v !== "string") return "";
+  try {
+    return decodeURIComponent(v);
+  } catch {
+    return v;
+  }
 }
 
 export function createIrcServer(options = {}) {
@@ -173,6 +221,71 @@ export function createIrcServer(options = {}) {
     const a = req.socket.remoteAddress || "";
     return a === "127.0.0.1" || a === "::1" || a === "::ffff:127.0.0.1";
   }
+
+  // ---- Per-boot local auto-sign token (DNS-rebinding / cross-site hardening) ----
+  const localAutoSignToken = crypto.randomBytes(32).toString("hex");
+  const localTokenDir = options.stateDir || path.resolve(process.cwd(), ".dnis-irc-state");
+  const localTokenPath = path.join(localTokenDir, LOCAL_TOKEN_FILE);
+
+  function writeLocalAutoSignToken() {
+    fs.mkdirSync(localTokenDir, { recursive: true, mode: 0o700 });
+    try { fs.unlinkSync(localTokenPath); } catch {}
+    const fd = fs.openSync(localTokenPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0), 0o600);
+    try {
+      fs.writeSync(fd, localAutoSignToken + "\n");
+    } finally {
+      fs.closeSync(fd);
+    }
+    try { fs.chmodSync(localTokenPath, 0o600); } catch {}
+  }
+
+  function removeLocalAutoSignToken() {
+    try {
+      if (fs.readFileSync(localTokenPath, "utf8").trim() === localAutoSignToken) fs.unlinkSync(localTokenPath);
+    } catch {}
+  }
+
+  function listeningPort() {
+    const addr = server.address();
+    return addr && typeof addr === "object" ? addr.port : port;
+  }
+
+  // Strict loopback Host header: exactly 127.0.0.1:<port>, localhost:<port> or [::1]:<port>.
+  function hasStrictLoopbackHost(req) {
+    const h = String(req.headers.host || "").trim().toLowerCase();
+    const p = listeningPort();
+    const allowed = ["127.0.0.1:" + p, "localhost:" + p, "[::1]:" + p];
+    if (p === 80) allowed.push("127.0.0.1", "localhost", "[::1]");
+    return allowed.includes(h);
+  }
+
+  // Origin must be absent (non-browser / same-origin GET) or exactly this server's loopback origin.
+  function hasStrictLoopbackOrigin(req) {
+    const o = req.headers.origin;
+    if (o === undefined) return true;
+    const v = String(o).trim().toLowerCase();
+    const p = listeningPort();
+    return ["http://127.0.0.1:" + p, "http://localhost:" + p, "http://[::1]:" + p].includes(v);
+  }
+
+  function isCrossSiteFetch(req) {
+    const sfs = String(req.headers["sec-fetch-site"] || "").trim().toLowerCase();
+    return sfs === "cross-site";
+  }
+
+  /** True only for same-machine, same-origin local requests (defeats DNS rebinding). */
+  function isStrictLocalRequest(req) {
+    return isLoopback(req) && hasStrictLoopbackHost(req) && hasStrictLoopbackOrigin(req) && !isCrossSiteFetch(req);
+  }
+
+  function hasValidLocalAutoSignToken(req) {
+    const t = req.headers[LOCAL_TOKEN_HEADER];
+    if (typeof t !== "string") return false;
+    const a = Buffer.from(t.trim(), "utf8");
+    const b = Buffer.from(localAutoSignToken, "utf8");
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
   const sseClients = new Set();
 
   function broadcastEvent(type, data) {
@@ -215,6 +328,12 @@ export function createIrcServer(options = {}) {
         const actualPort = addr && typeof addr === "object" ? addr.port : port;
         const d = await bridge.call("get_dnis_service", { port: actualPort });
         return sendJson(res, 200, d);
+      }
+
+      if (method === "GET" && pathname === "/api/dnis-router-status") {
+        // On-demand re-register (e.g. right after the DNIS router was started).
+        if (parsedUrl.searchParams.get("reregister") === "1") await registerWithDnisRouter();
+        return sendJson(res, 200, { ok: true, ...routerStatus });
       }
 
       if (method === "GET" && pathname === "/api/moderation-lists") {
@@ -329,14 +448,99 @@ export function createIrcServer(options = {}) {
         return sendJson(res, 200, { message: enriched });
       }
 
+      // ---- Session-scoped volatile file sharing (max 10 MB per file) ----
+      if (pathname === "/api/files" || pathname.startsWith("/api/files/")) {
+        // Shared files are visible to joined chat participants of this live IRC session.
+        let actor = null;
+        if (isAuthenticatedHost(req)) {
+          actor = { nick: await hostNick(), asHost: true };
+        } else {
+          const session = chatSessionOf(req);
+          if (session) actor = { nick: session.nick, asHost: session.asHost };
+        }
+        if (!actor) {
+          return sendJson(res, 403, {
+            ok: false,
+            code: "SESSION_REQUIRED",
+            message: "Join the chat first: shared session files require a chat session (X-Chat-Session)."
+          });
+        }
+
+        if (method === "POST" && pathname === "/api/files") {
+          const data = await readBinaryBody(req, MAX_SHARED_FILE_BYTES);
+          if (data.length === 0) {
+            return sendJson(res, 400, { ok: false, code: "EMPTY_FILE", message: "Cannot share an empty file." });
+          }
+          const filename = decodeHeaderValue(req.headers["x-file-name"]) || parsedUrl.searchParams.get("filename") || "shared-file";
+          const channel = decodeHeaderValue(req.headers["x-channel"]) || parsedUrl.searchParams.get("channel") || "#general";
+          const mime = String(req.headers["content-type"] || "application/octet-stream");
+          const result = await bridge.call("share_file", {
+            channel,
+            sender: actor.nick,
+            filename,
+            mime_type: mime,
+            data_base64: data.toString("base64"),
+            as_verified_host: actor.asHost
+          });
+          const enriched = enrichMessage(result.message);
+          broadcastEvent("message", { message: enriched, garlic_frame: result.garlic_frame });
+          broadcastEvent("file_share", { file: result.file, message: enriched });
+          return sendJson(res, 201, { ok: true, file: result.file, message: enriched });
+        }
+
+        if (method === "GET" && pathname === "/api/files") {
+          const channel = parsedUrl.searchParams.get("channel") || undefined;
+          const list = await bridge.call("list_files", channel ? { channel } : {});
+          return sendJson(res, 200, { ok: true, ...list });
+        }
+
+        const fileMatch = pathname.match(/^\/api\/files\/([A-Fa-f0-9]{24})$/);
+        if (method === "GET" && fileMatch) {
+          const got = await bridge.call("get_file", { id: fileMatch[1] });
+          const bytes = Buffer.from(got.data_base64, "base64");
+          const sha = crypto.createHash("sha256").update(bytes).digest("hex");
+          if (sha !== String(got.file.sha256).toLowerCase()) {
+            return sendJson(res, 500, { ok: false, code: "FILE_INTEGRITY_FAILED", message: "Shared file failed its SHA-256 integrity check." });
+          }
+          res.writeHead(200, {
+            ...SECURITY_HEADERS,
+            "Content-Type": "application/octet-stream",
+            "Content-Length": bytes.length,
+            "Content-Disposition": got.content_disposition,
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+            "Cache-Control": "no-store",
+            "X-File-Sha256": sha,
+            "X-File-Mime-Type": String(got.file.mime_type).replace(/[^A-Za-z0-9!#$&^_.+\-/]/g, "")
+          });
+          res.end(bytes);
+          return;
+        }
+
+        return sendJson(res, 405, { ok: false, code: "METHOD_NOT_ALLOWED", message: "Method not allowed" });
+      }
+
       // Root-certificate host authentication: server-issued single-use nonce + Ed25519 signature.
       if (method === "GET" && pathname === "/api/host/challenge") {
         const ch = await bridge.call("issue_host_challenge");
         return sendJson(res, 200, {
           ok: true,
           ...ch,
-          local_root_key_signing_available: isLoopback(req)
+          local_root_key_signing_available: isStrictLocalRequest(req)
         });
+      }
+
+      // Per-boot local auto-sign token: served ONLY to same-origin local UI requests
+      // that pass the strict loopback Host / Origin / Sec-Fetch-Site checks.
+      if (method === "GET" && pathname === "/api/host/local-auto-sign-token") {
+        if (!isStrictLocalRequest(req)) {
+          return sendJson(res, 403, {
+            ok: false,
+            code: "LOCAL_ONLY_FORBIDDEN",
+            message: "The local auto-sign token is only served to same-origin requests from this device's loopback IRC UI."
+          });
+        }
+        return sendJson(res, 200, { ok: true, local_auto_sign_token: localAutoSignToken, header: "X-Local-Auto-Sign-Token" });
       }
 
       if (method === "POST" && pathname === "/api/host/auth") {
@@ -361,11 +565,18 @@ export function createIrcServer(options = {}) {
         if (!signatureHex && body.use_local_root_key === true) {
           // Optional local-only unlock helper: the daemon signs the issued challenge with the
           // container root key, only for loopback callers. Nothing secret is ever logged.
-          if (!isLoopback(req)) {
+          if (!isStrictLocalRequest(req)) {
             return sendJson(res, 403, {
               ok: false,
               code: "UNAUTHORIZED_NOT_ROOT_ADMIN",
-              message: "Local root-key signing is only available to loopback clients."
+              message: "Local root-key signing is only available to same-origin loopback clients (strict Host/Origin/Sec-Fetch-Site check failed)."
+            });
+          }
+          if (!hasValidLocalAutoSignToken(req)) {
+            return sendJson(res, 403, {
+              ok: false,
+              code: "LOCAL_AUTO_SIGN_TOKEN_REQUIRED",
+              message: "Local root-key signing requires the per-boot X-Local-Auto-Sign-Token header issued to the local UI."
             });
           }
           try {
@@ -537,17 +748,77 @@ export function createIrcServer(options = {}) {
     }
   });
 
+  // ---- DNIS router auto-registration (service slot "irc") ----
+  // Registers this isolated IRC container with the local DNIS protocol router on
+  // 127.0.0.1:17777. Non-fatal when the router is not running yet: retried
+  // periodically and re-registered on demand so a router started later picks it up.
+  const routerUrl = String(
+    options.routerUrl ?? process.env.DNIS_ROUTER_URL ?? "http://127.0.0.1:17777"
+  ).replace(/\/+$/, "");
+  const routerRegistrationEnabled =
+    options.registerWithRouter ?? (process.env.DNIS_IRC_REGISTER_ROUTER !== "0" && routerUrl !== "");
+  const routerRetryMs = Number(options.routerRetryMs ?? process.env.DNIS_IRC_ROUTER_RETRY_MS ?? 15000);
+  let routerTimer = null;
+  let routerHostAddress = null;
+  const routerStatus = { enabled: routerRegistrationEnabled, router: routerUrl, registered: false, attempts: 0, last_error: null, last_registered_at_ms: null };
+
+  async function registerWithDnisRouter() {
+    if (!routerRegistrationEnabled) return routerStatus;
+    routerStatus.attempts += 1;
+    try {
+      const res = await fetch(routerUrl + "/api/register-service", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          service: "irc",
+          endpoint: "http://127.0.0.1:" + listeningPort(),
+          hostAddress: routerHostAddress,
+          protocol: "elysium-irc"
+        }),
+        signal: AbortSignal.timeout(3000)
+      });
+      const data = await res.json().catch(() => ({}));
+      routerStatus.registered = res.ok && data.ok !== false;
+      routerStatus.last_error = routerStatus.registered ? null : "router responded " + res.status;
+      if (routerStatus.registered) routerStatus.last_registered_at_ms = Date.now();
+    } catch (e) {
+      routerStatus.registered = false;
+      routerStatus.last_error = e?.cause?.code || e?.name || e?.message || "unreachable";
+    }
+    return routerStatus;
+  }
+
+  function startRouterRegistration(hostAddress) {
+    routerHostAddress = hostAddress;
+    if (!routerRegistrationEnabled) return;
+    registerWithDnisRouter().catch(() => {});
+    routerTimer = setInterval(() => {
+      registerWithDnisRouter().catch(() => {});
+    }, Math.max(1000, routerRetryMs));
+    routerTimer.unref?.();
+  }
+
+  function stopRouterRegistration() {
+    if (routerTimer) clearInterval(routerTimer);
+    routerTimer = null;
+  }
+
   let actualUrl = "http://" + host + ":" + port;
 
   return {
     server,
     bridge,
+    routerStatus,
+    registerWithDnisRouter,
+    localTokenPath,
     get url() {
       return actualUrl;
     },
     async start() {
       bridge.start();
-      await bridge.call("get_identity");
+      const ident = await bridge.call("get_identity");
+      writeLocalAutoSignToken();
+      startRouterRegistration(ident?.certificate?.address || null);
       await new Promise((resolve, reject) => {
         server.once("error", reject);
         server.listen(port, host, () => {
@@ -562,6 +833,8 @@ export function createIrcServer(options = {}) {
       return actualUrl;
     },
     async stop() {
+      stopRouterRegistration();
+      removeLocalAutoSignToken();
       for (const client of sseClients) {
         try { client.end(); } catch {}
       }

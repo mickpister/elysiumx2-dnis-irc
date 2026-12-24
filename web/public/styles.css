@@ -261,3 +261,20 @@ html, body { margin: 0; padding: 0; height: 100%; font-family: -apple-system, Bl
 .recovery-toggle { display: flex; align-items: center; gap: 8px; margin: 8px 0 12px; font-weight: 600; cursor: pointer; }
 .recovery-actions, .recovery-export { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; }
 .recovery-details { font-size: 11.5px; white-space: pre-wrap; word-break: break-all; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 8px; max-height: 180px; overflow: auto; }
+
+/* Session-scoped shared file download cards */
+.file-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--border, #2d3748);
+  border-radius: 10px;
+  background: rgba(127, 127, 127, 0.08);
+  max-width: 520px;
+}
+.file-card-icon { font-size: 22px; }
+.file-card-info { flex: 1; min-width: 0; }
+.file-card-name { font-weight: 600; overflow-wrap: anywhere; }
+.file-card-meta { font-size: 12px; opacity: 0.75; overflow-wrap: anywhere; }
