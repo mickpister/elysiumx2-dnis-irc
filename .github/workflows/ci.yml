@@ -1,0 +1,31 @@
+name: ElysiumX² DNIS IRC CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Run Rust core tests
+        run: cargo test --manifest-path rust-core/Cargo.toml
+
+      - name: Build Rust core release binary
+        run: cargo build --release --manifest-path rust-core/Cargo.toml
+
+      - name: Run Node.js unit and end-to-end tests
+        run: npm test

@@ -1,0 +1,36 @@
+{
+  "name": "@elysiumx2/dnis-irc",
+  "version": "1.0.0",
+  "description": "ElysiumX² DNIS IRC Chat — Memory-safe Rust core + secure Node.js immersive client with sole root-certificate host admin enforcement",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "elysium-dnis-irc": "./web/src/cli.js"
+  },
+  "scripts": {
+    "start": "node web/src/cli.js",
+    "test": "node --test web/test/*.test.js",
+    "build:rust": "cargo build --release --manifest-path rust-core/Cargo.toml",
+    "test:rust": "cargo test --manifest-path rust-core/Cargo.toml",
+    "test:all": "npm run test:rust && npm test"
+  },
+  "keywords": [
+    "elysiumx2",
+    "dnis",
+    "irc",
+    "decentralized-chat",
+    "rust",
+    "nodejs",
+    "ed25519",
+    "sha3-256",
+    "root-certificate",
+    "garlic-routing",
+    "gossip-protocol",
+    "zero-trust",
+    "emoji-chat",
+    "sovereign-hosting"
+  ],
+  "license": "MIT"
+}

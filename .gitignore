@@ -1,0 +1,5 @@
+rust-core/target/
+.dnis-irc-state/
+node_modules/
+.DS_Store
+*.log

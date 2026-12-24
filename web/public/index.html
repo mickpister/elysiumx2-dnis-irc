@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ElysiumX² DNIS IRC Chat</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-logo" aria-hidden="true">🛡️</span>
+        <div>
+          <div class="brand-title">ElysiumX² DNIS IRC</div>
+          <div class="brand-sub" id="dnis-address">Connecting to Rust core…</div>
+        </div>
+      </div>
+
+      <div class="topbar-center">
+        <div class="search-wrap">
+          <input id="search-input" type="search" placeholder="Search messages (Ctrl+K)…" autocomplete="off" />
+          <div id="search-results" class="popover hidden"></div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="copy-addr-btn" class="btn btn-ghost" title="Copy elysium-irc:// address">📋 Copy Address</button>
+        <button id="host-auth-btn" class="btn btn-outline" title="Authenticate with Host Root Certificate">🔑 Host Root Unlock</button>
+        <button id="theme-toggle-btn" class="btn btn-ghost" title="Toggle Dark / Light theme">🌙</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <aside class="sidebar sidebar-left">
+        <div class="panel-header">
+          <span>Channels</span>
+          <button id="new-channel-btn" class="btn-icon host-only hidden" title="Create channel (Host Root Admin only)">＋</button>
+        </div>
+        <ul id="channel-list" class="channel-list"></ul>
+
+        <div class="identity-card">
+          <div class="identity-card-title">🔒 Sole Root-Cert Admin</div>
+          <p class="identity-card-text">
+            Only the root-certificate host of this <code>elysium-irc://</code> address has admin authority.
+            Subordinate admins (<code>/op</code>, <code>/addadmin</code>, <code>/promote</code>) are cryptographically forbidden.
+          </p>
+          <div class="cert-fp" id="cert-fp" title="Root Certificate SHA3-256 Fingerprint"></div>
+        </div>
+
+        <div class="nick-box">
+          <label for="nick-input">Your Nickname</label>
+          <div class="nick-row">
+            <input id="nick-input" type="text" maxlength="28" value="guest" />
+            <button id="join-btn" class="btn btn-primary btn-sm">Join</button>
+          </div>
+        </div>
+      </aside>
+
+      <section class="chat-pane">
+        <div class="channel-bar">
+          <div>
+            <h1 id="active-channel-name">#general</h1>
+            <p id="active-channel-topic" class="channel-topic"></p>
+          </div>
+          <div class="channel-bar-actions host-only hidden">
+            <button id="edit-topic-btn" class="btn btn-ghost btn-sm">✏️ Set Topic</button>
+            <button id="lock-topic-btn" class="btn btn-ghost btn-sm">🔒 Lock Topic</button>
+          </div>
+        </div>
+
+        <div id="toast-banner" class="toast hidden" role="status"></div>
+
+        <div id="message-feed" class="message-feed" aria-live="polite"></div>
+
+        <div class="composer-wrap">
+          <div id="shortcode-popup" class="popover shortcode-popup hidden"></div>
+          <div id="emoji-picker" class="popover emoji-picker hidden">
+            <div class="emoji-picker-top">
+              <input id="emoji-search" type="search" placeholder="Search emojis (:fire:, rocket, lock…)" />
+            </div>
+            <div id="emoji-tabs" class="emoji-tabs"></div>
+            <div id="emoji-grid" class="emoji-grid"></div>
+          </div>
+
+          <form id="composer-form" class="composer">
+            <button type="button" id="emoji-toggle-btn" class="btn-icon" title="Emoji Picker (Ctrl+E)">😀</button>
+            <textarea id="message-input" rows="1" placeholder="Message #general — supports hyperlinks (https://, dnis://, elysium-irc://, gopher://) and :emoji: shortcodes…"></textarea>
+            <button type="submit" class="btn btn-primary">Send</button>
+          </form>
+          <div class="composer-hint">
+            <span>Enter to send · Shift+Enter newline · Ctrl+E emojis · Ctrl+K search</span>
+            <span id="connection-pill" class="status-pill">🟢 Live SSE</span>
+          </div>
+        </div>
+      </section>
+
+      <aside class="sidebar sidebar-right">
+        <div class="panel-header">
+          <span>Members</span>
+          <span id="member-count" class="badge">0</span>
+        </div>
+        <div class="sole-admin-note">
+          👑 Verified Host Root Admin = 1 max
+        </div>
+        <ul id="member-list" class="member-list"></ul>
+      </aside>
+    </main>
+  </div>
+
+  <div id="host-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <h2>🔑 Host Root-Certificate Unlock</h2>
+      <p>Enter the local Host Unlock Token printed by the ElysiumX² DNIS IRC server at startup to enable cryptographically signed host-only moderation controls.</p>
+      <form id="host-auth-form">
+        <input id="host-secret-input" type="password" placeholder="Paste Host Unlock Token…" autocomplete="off" required />
+        <div class="modal-actions">
+          <button type="button" id="host-modal-cancel" class="btn btn-ghost">Cancel</button>
+          <button type="submit" class="btn btn-primary">Verify Root Cert</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
