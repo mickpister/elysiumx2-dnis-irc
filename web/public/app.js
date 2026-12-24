@@ -463,7 +463,97 @@ function setupEventListeners() {
       $("shortcode-popup").classList.add("hidden");
       $("search-results").classList.add("hidden");
       $("host-modal").classList.add("hidden");
+      $("recovery-modal").classList.add("hidden");
     }
+  });
+}
+
+
+// ---- Host Admin: Chat History & Recovery (sole root-certificate host only) ----
+function renderRecoveryStatus(st) {
+  const on = Boolean(st.auto_recovery);
+  $("auto-recovery-toggle").checked = on;
+  $("auto-recovery-state").textContent = on ? "ON" : "OFF";
+  const mode = $("recovery-mode");
+  mode.textContent = on
+    ? "Mode: 🟢 Auto-Recovery ON — signed container snapshots are written on every change"
+    : "Mode: 🟡 Volatile — chat history is in memory only";
+  mode.classList.toggle("on", on);
+  const lines = [
+    "Channels: " + st.channel_count + "   Messages: " + st.message_count,
+    "Disk snapshot: " + (st.snapshot_exists
+      ? "present (" + (st.snapshot_trigger || "?") + ", " + new Date(st.snapshot_saved_at_ms || 0).toLocaleString() + ")"
+      : "none"),
+    "Restored on startup: " + (st.restored_from_snapshot ? "yes (" + st.restored_message_count + " messages)" : "no")
+  ];
+  if (st.snapshot_path) lines.push("Snapshot path: " + st.snapshot_path);
+  if (st.startup_recovery_error) lines.push("⚠ Startup recovery: " + st.startup_recovery_error);
+  if (st.last_snapshot_error) lines.push("⚠ Last snapshot: " + st.last_snapshot_error);
+  $("recovery-details").textContent = lines.join("\n");
+}
+
+async function refreshRecoveryStatus() {
+  const res = await api("/api/admin/recovery");
+  renderRecoveryStatus(res.status);
+}
+
+async function exportChat(format) {
+  const res = await fetch("/api/admin/export-chat?format=" + encodeURIComponent(format), { headers: headers() });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.message || data.code || "Export failed");
+  }
+  const blob = await res.blob();
+  const cd = res.headers.get("content-disposition") || "";
+  const m = cd.match(/filename="([^"]+)"/);
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = m ? m[1] : "dnis-irc-chat-export." + format;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+function setupRecoveryUi() {
+  $("recovery-open-btn").addEventListener("click", async () => {
+    $("recovery-modal").classList.remove("hidden");
+    try { await refreshRecoveryStatus(); } catch (err) { showToast(err.message, true); }
+  });
+  $("recovery-close-btn").addEventListener("click", () => $("recovery-modal").classList.add("hidden"));
+  $("auto-recovery-toggle").addEventListener("change", async (e) => {
+    const enabled = e.target.checked;
+    try {
+      const res = await api("/api/admin/auto-recovery", { method: "POST", body: JSON.stringify({ enabled }) });
+      renderRecoveryStatus(res.status);
+      showToast(enabled ? "🟢 Auto-Recovery ON — signed container snapshot saved" : "🟡 Auto-Recovery OFF — chat is volatile again");
+    } catch (err) {
+      e.target.checked = !enabled;
+      showToast(err.message, true);
+    }
+  });
+  $("save-snapshot-btn").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/admin/save-snapshot", { method: "POST", body: "{}" });
+      renderRecoveryStatus(res.status);
+      showToast("💾 Signed chat snapshot saved to the IRC container");
+    } catch (err) { showToast(err.message, true); }
+  });
+  $("clear-snapshot-btn").addEventListener("click", async () => {
+    if (!window.confirm("Clear the saved chat-snapshot.json from the IRC container?")) return;
+    try {
+      const res = await api("/api/admin/clear-snapshot", { method: "POST", body: "{}" });
+      renderRecoveryStatus(res.status);
+      showToast(res.cleared ? "🧹 Disk snapshot cleared" : "No disk snapshot to clear");
+    } catch (err) { showToast(err.message, true); }
+  });
+  document.querySelectorAll(".export-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        await exportChat(btn.dataset.format);
+        showToast("⬇ Chat exported as " + btn.dataset.format.toUpperCase());
+      } catch (err) { showToast(err.message, true); }
+    });
   });
 }
 
@@ -498,6 +588,7 @@ function connectSse() {
 
 async function init() {
   setupEventListeners();
+  setupRecoveryUi();
   const [identity, emojiData] = await Promise.all([api("/api/identity"), api("/api/emojis")]);
   state.identity = identity;
   state.emojiCategories = emojiData.categories || [];

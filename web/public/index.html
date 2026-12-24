@@ -27,6 +27,7 @@
       <div class="topbar-actions">
         <button id="copy-addr-btn" class="btn btn-ghost" title="Copy elysium-irc:// address">📋 Copy Address</button>
         <button id="host-auth-btn" class="btn btn-outline" title="Authenticate with Host Root Certificate">🔑 Host Root Unlock</button>
+        <button id="recovery-open-btn" class="btn btn-outline host-only hidden" title="Host Admin: Chat History &amp; Recovery">💾 Chat History &amp; Recovery</button>
         <button id="theme-toggle-btn" class="btn btn-ghost" title="Toggle Dark / Light theme">🌙</button>
       </div>
     </header>
@@ -119,6 +120,39 @@
           <button type="submit" class="btn btn-primary">Verify Root Cert</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <div id="recovery-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="recovery-title">
+    <div class="modal-card recovery-card">
+      <h2 id="recovery-title">💾 Host Admin — Chat History &amp; Recovery</h2>
+      <p class="recovery-sole">👑 Sole root-certificate host admin only. No subordinate admins exist or can be added.</p>
+      <div id="recovery-mode" class="recovery-mode">Mode: …</div>
+      <p class="recovery-help">
+        <strong>Volatile (default):</strong> messages live in memory only, so an intermittent connection drop or daemon restart clears unsaved history.<br />
+        <strong>Auto-Recovery (Container Snapshot):</strong> when ON, the Rust core atomically writes a root-key-signed <code>chat-snapshot.json</code>
+        (all channels, messages, speakers, timestamps, hyperlinks and reactions) into the isolated IRC container data folder on every change,
+        and verifies + reloads it on startup.
+      </p>
+      <label class="recovery-toggle">
+        <input type="checkbox" id="auto-recovery-toggle" />
+        <span>Auto-Recovery (Container Snapshot)</span>
+        <span id="auto-recovery-state" class="badge">OFF</span>
+      </label>
+      <div class="recovery-actions">
+        <button type="button" id="save-snapshot-btn" class="btn btn-primary btn-sm">💾 Manual Save Snapshot</button>
+        <button type="button" id="clear-snapshot-btn" class="btn btn-ghost btn-sm">🧹 Clear Disk Snapshot</button>
+      </div>
+      <div class="recovery-export">
+        <span>Export Chat:</span>
+        <button type="button" class="btn btn-outline btn-sm export-btn" data-format="json">⬇ JSON</button>
+        <button type="button" class="btn btn-outline btn-sm export-btn" data-format="txt">⬇ TXT</button>
+        <button type="button" class="btn btn-outline btn-sm export-btn" data-format="md">⬇ Markdown</button>
+      </div>
+      <pre id="recovery-details" class="recovery-details"></pre>
+      <div class="modal-actions">
+        <button type="button" id="recovery-close-btn" class="btn btn-ghost">Close</button>
+      </div>
     </div>
   </div>
 

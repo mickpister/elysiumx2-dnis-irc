@@ -173,6 +173,31 @@ pub fn handle_rpc_request(engine: &mut IrcEngine, req: RpcRequest) -> RpcRespons
                 Err(e) => RpcResponse::err(id, e),
             }
         }
+        "get_recovery_status" => RpcResponse::ok(id, json!(engine.recovery_status())),
+        "set_auto_recovery" => {
+            let Some(enabled) = req.params.get("enabled").and_then(|v| v.as_bool()) else {
+                return RpcResponse::err(id, EngineError::new("INVALID_PARAMS", "enabled (boolean) required"));
+            };
+            match engine.set_auto_recovery(enabled) {
+                Ok(st) => RpcResponse::ok(id, json!(st)),
+                Err(e) => RpcResponse::err(id, e),
+            }
+        }
+        "save_snapshot" => match engine.save_snapshot_manual() {
+            Ok(st) => RpcResponse::ok(id, json!(st)),
+            Err(e) => RpcResponse::err(id, e),
+        },
+        "clear_snapshot" => match engine.clear_disk_snapshot() {
+            Ok((existed, st)) => RpcResponse::ok(id, json!({ "cleared": existed, "status": st })),
+            Err(e) => RpcResponse::err(id, e),
+        },
+        "export_chat" => {
+            let format = req.params.get("format").and_then(|v| v.as_str()).unwrap_or("json");
+            match engine.export_chat(format) {
+                Ok(ex) => RpcResponse::ok(id, json!(ex)),
+                Err(e) => RpcResponse::err(id, e),
+            }
+        }
         "attempt_admin_delegation" => {
             let attempted = req
                 .params

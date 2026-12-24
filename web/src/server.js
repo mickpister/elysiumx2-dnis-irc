@@ -85,6 +85,11 @@ function mapErrorStatus(err) {
         return 403;
       case "RATE_LIMITED":
         return 429;
+      case "NO_DATA_DIR":
+      case "SNAPSHOT_WRITE_FAILED":
+      case "RECOVERY_SETTINGS_WRITE_FAILED":
+      case "SNAPSHOT_CLEAR_FAILED":
+        return 500;
       case "CHANNEL_NOT_FOUND":
       case "MESSAGE_NOT_FOUND":
         return 404;
@@ -302,6 +307,60 @@ export function createIrcServer(options = {}) {
           users: channelsData.users
         });
         return sendJson(res, 200, { ok: true, result, ...channelsData });
+      }
+
+      // ---- Host Admin: Chat History & Recovery (sole root-certificate host only) ----
+      if (pathname.startsWith("/api/admin/") && ["/api/admin/recovery", "/api/admin/auto-recovery", "/api/admin/save-snapshot", "/api/admin/clear-snapshot", "/api/admin/export-chat"].includes(pathname)) {
+        if (!isAuthenticatedHost(req)) {
+          return sendJson(res, 403, {
+            ok: false,
+            code: "UNAUTHORIZED_NOT_ROOT_ADMIN",
+            message: "Only the sole root-certificate host admin may view, save, export, or change chat history recovery."
+          });
+        }
+
+        if (method === "GET" && pathname === "/api/admin/recovery") {
+          const status = await bridge.call("get_recovery_status");
+          return sendJson(res, 200, { ok: true, status });
+        }
+
+        if (method === "POST" && pathname === "/api/admin/auto-recovery") {
+          const body = await readJsonBody(req);
+          if (typeof body.enabled !== "boolean") {
+            return sendJson(res, 400, { ok: false, code: "INVALID_PARAMS", message: "enabled (boolean) is required" });
+          }
+          const status = await bridge.call("set_auto_recovery", { enabled: body.enabled });
+          broadcastEvent("recovery", { status });
+          return sendJson(res, 200, { ok: true, status });
+        }
+
+        if (method === "POST" && pathname === "/api/admin/save-snapshot") {
+          const status = await bridge.call("save_snapshot");
+          return sendJson(res, 200, { ok: true, status });
+        }
+
+        if (method === "POST" && pathname === "/api/admin/clear-snapshot") {
+          const result = await bridge.call("clear_snapshot");
+          return sendJson(res, 200, { ok: true, ...result });
+        }
+
+        if (method === "GET" && pathname === "/api/admin/export-chat") {
+          const format = parsedUrl.searchParams.get("format") || "json";
+          const exported = await bridge.call("export_chat", { format });
+          const download = parsedUrl.searchParams.get("download") !== "0";
+          res.writeHead(200, {
+            ...SECURITY_HEADERS,
+            "Content-Type": exported.content_type,
+            "Cache-Control": "no-store",
+            ...(download
+              ? { "Content-Disposition": 'attachment; filename="' + String(exported.filename).replace(/[^A-Za-z0-9._-]/g, "_") + '"' }
+              : {})
+          });
+          res.end(exported.content);
+          return;
+        }
+
+        return sendJson(res, 405, { ok: false, code: "METHOD_NOT_ALLOWED", message: "Method not allowed" });
       }
 
       if (

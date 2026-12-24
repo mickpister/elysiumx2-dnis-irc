@@ -68,7 +68,8 @@ npm start
 | `HOST` | `127.0.0.1` | Local bind address |
 | `PORT` | `17780` | Local HTTP/SSE port |
 | `DNIS_IRC_LABEL` | `elysium-hub` | Label for your `elysium-irc://<label>.<base58id>` address |
-| `DNIS_IRC_STATE_DIR` | `./.dnis-irc-state` | Directory for persisted root identity and channel state |
+| `DNIS_IRC_STATE_DIR` | `./.dnis-irc-state` | Container data directory for the root identity, signed `chat-recovery.json`, and the signed `chat-snapshot.json` |
+| `DNIS_IRC_AUTO_RECOVERY` | `0` | Set `1` to enable Auto-Recovery on first start (only if the host admin has not saved a recovery preference yet) |
 | `DNIS_IRC_CORE_BIN` | auto-detected | Optional explicit path to compiled `dnis-irc-core` binary |
 
 ---
@@ -81,6 +82,19 @@ npm start
 - **Host-Only Controls:** Moderation controls (create/delete channels, lock/set topic, delete messages, mute, kick, ban) are hidden from regular users and cryptographically gated behind the host's root certificate.
 
 ---
+
+## Host Admin: Chat History & Recovery
+
+Only the sole root-certificate host admin (after **Host Root Unlock**) sees **Chat History & Recovery**:
+
+- **Volatile by default (Auto-Recovery OFF):** chat history lives in memory only; a restart or intermittent drop clears unsaved history.
+- **Auto-Recovery (Container Snapshot) ON:** the Rust core atomically writes a root-key-signed `chat-snapshot.json` (channels, messages, speakers, timestamps, hyperlinks, reactions) into the container data dir on every change and verifies + reloads it on startup. A tampered snapshot is rejected fail-closed and never loaded.
+- **Manual Save Snapshot** writes a signed snapshot on demand; **Clear Disk Snapshot** wipes it.
+- **Export Chat** downloads the full archive as JSON, TXT, or Markdown: `GET /api/admin/export-chat?format=json|txt|md` (host session required).
+
+## IRC Wizard Complete Script (isolated IRC container)
+
+`web/src/wizard-script.js` exports `generateIrcWizardCompleteScript({ platform, label, hostAddress, port, rootCertPem, rootPrivateKeyPem, autoRecovery })` for `termux`, `ish`, `macos`, `windows-ps`, and `windows-wsl`. Each script is a setup daemon for an isolated IRC container earmarked exclusively for IRC chats at `~/.elysiumx2-dnis-irc-container/<label>/`: it installs dependencies, imports this repository into the container root, isolates the root certificate/private key and optional `chat-snapshot.json` in the container sandbox, builds `dnis-irc-core`, and starts the prepackaged IRC service on `127.0.0.1:17780`.
 
 ## License
 

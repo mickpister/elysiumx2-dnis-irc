@@ -219,7 +219,14 @@ pub struct IrcEngine {
     used_nonces: HashSet<String>,
     rate_limiter: RateLimiter,
     message_seq: u64,
-    state_path: Option<PathBuf>,
+    /// Container data dir (root identity, signed recovery settings, chat-snapshot.json).
+    data_dir: Option<PathBuf>,
+    /// Auto-Recovery (Container Snapshot). OFF by default: chat is volatile.
+    auto_recovery: bool,
+    restored_from_snapshot: bool,
+    restored_message_count: usize,
+    last_snapshot_error: Option<String>,
+    startup_recovery_error: Option<String>,
 }
 
 impl IrcEngine {
@@ -265,7 +272,7 @@ impl IrcEngine {
             },
         );
 
-        let state_path = state_dir.map(|d| d.join("irc_state.json"));
+        let data_dir = state_dir.map(|d| d.to_path_buf());
         let mut engine = Self {
             identity,
             host_admin_pubkey,
@@ -277,9 +284,14 @@ impl IrcEngine {
             used_nonces: HashSet::new(),
             rate_limiter: RateLimiter::new(12, 10_000),
             message_seq: 0,
-            state_path,
+            data_dir,
+            auto_recovery: false,
+            restored_from_snapshot: false,
+            restored_message_count: 0,
+            last_snapshot_error: None,
+            startup_recovery_error: None,
         };
-        let _ = engine.load_state();
+        engine.init_recovery();
         engine
     }
 
@@ -790,37 +802,205 @@ impl IrcEngine {
         })
     }
 
-    pub fn save_state(&self) -> Result<(), String> {
-        let Some(ref path) = self.state_path else {
-            return Ok(());
-        };
-        let state = PersistedState {
+    fn current_state(&self) -> crate::snapshot::SnapshotState {
+        crate::snapshot::SnapshotState {
             channels: self.channels.clone(),
             banned_nicks: self.banned_nicks.clone(),
             muted_nicks: self.muted_nicks.clone(),
             message_seq: self.message_seq,
-        };
-        let serialized = serde_json::to_string_pretty(&state)
-            .map_err(|e| format!("Failed to serialize IRC state: {}", e))?;
-        fs::write(path, serialized).map_err(|e| format!("Failed to write IRC state: {}", e))
+        }
     }
 
-    pub fn load_state(&mut self) -> Result<(), String> {
-        let Some(ref path) = self.state_path else {
+    fn message_count(&self) -> usize {
+        self.channels.values().map(|c| c.messages.len()).sum()
+    }
+
+    fn require_data_dir(&self) -> Result<PathBuf, EngineError> {
+        self.data_dir.clone().ok_or_else(|| {
+            EngineError::new(
+                "NO_DATA_DIR",
+                "Chat snapshots require a container data directory (start dnis-irc-core with --state-dir)",
+            )
+        })
+    }
+
+    /// Startup: load the root-signed Auto-Recovery preference. Only when it is ON
+    /// is the signed chat-snapshot.json verified and reloaded. A tampered or
+    /// invalid snapshot is rejected fail-closed (never loaded) and the daemon
+    /// starts with a fresh volatile chat state.
+    fn init_recovery(&mut self) {
+        let Some(dir) = self.data_dir.clone() else {
+            return;
+        };
+        let addr = self.identity.certificate.address.clone();
+        match crate::snapshot::read_verified_settings(
+            &crate::snapshot::settings_path(&dir),
+            &self.host_admin_pubkey,
+            &addr,
+        ) {
+            Ok(Some(flag)) => self.auto_recovery = flag,
+            Ok(None) => self.auto_recovery = false,
+            Err(e) => {
+                self.auto_recovery = false;
+                self.startup_recovery_error = Some(format!("Auto-Recovery settings rejected: {}", e));
+                return;
+            }
+        }
+        if !self.auto_recovery {
+            return;
+        }
+        let snap_path = crate::snapshot::snapshot_path(&dir);
+        if !snap_path.exists() {
+            return;
+        }
+        match crate::snapshot::read_and_verify_snapshot(&snap_path, &self.host_admin_pubkey, &addr) {
+            Ok(snap) => {
+                let st = snap.state;
+                if !st.channels.is_empty() {
+                    self.channels = st.channels;
+                }
+                self.banned_nicks = st.banned_nicks;
+                self.muted_nicks = st.muted_nicks;
+                self.message_seq = st.message_seq;
+                self.restored_from_snapshot = true;
+                self.restored_message_count = self.message_count();
+            }
+            Err(e) => {
+                self.startup_recovery_error =
+                    Some(format!("Saved chat snapshot rejected (fail-closed, not loaded): {}", e));
+            }
+        }
+    }
+
+    fn write_snapshot(&mut self, trigger: &str) -> Result<crate::snapshot::SignedChatSnapshot, EngineError> {
+        let dir = self.require_data_dir()?;
+        let snap = crate::snapshot::build_signed_snapshot(&self.identity, self.current_state(), trigger)
+            .map_err(|e| EngineError::new("SNAPSHOT_WRITE_FAILED", e))?;
+        crate::snapshot::write_signed_snapshot(&crate::snapshot::snapshot_path(&dir), &snap)
+            .map_err(|e| EngineError::new("SNAPSHOT_WRITE_FAILED", e))?;
+        self.last_snapshot_error = None;
+        Ok(snap)
+    }
+
+    /// Persist state after a change: only writes the signed container snapshot
+    /// while Auto-Recovery is ON. Otherwise chat history stays in memory only.
+    pub fn save_state(&self) -> Result<(), String> {
+        if !self.auto_recovery {
+            return Ok(());
+        }
+        let Some(ref dir) = self.data_dir else {
             return Ok(());
         };
-        if !path.exists() {
-            return Ok(());
-        }
-        let raw = fs::read_to_string(path).map_err(|e| format!("Failed to read IRC state: {}", e))?;
-        let state: PersistedState =
-            serde_json::from_str(&raw).map_err(|e| format!("Failed to parse IRC state: {}", e))?;
-        if !state.channels.is_empty() {
-            self.channels = state.channels;
-        }
-        self.banned_nicks = state.banned_nicks;
-        self.muted_nicks = state.muted_nicks;
-        self.message_seq = state.message_seq;
+        let snap = crate::snapshot::build_signed_snapshot(&self.identity, self.current_state(), "auto")?;
+        crate::snapshot::write_signed_snapshot(&crate::snapshot::snapshot_path(dir), &snap)
+    }
+
+    /// Retained for API compatibility; startup recovery is handled by init_recovery.
+    pub fn load_state(&mut self) -> Result<(), String> {
         Ok(())
+    }
+
+    pub fn auto_recovery_enabled(&self) -> bool {
+        self.auto_recovery
+    }
+
+    pub fn recovery_status(&self) -> crate::snapshot::RecoveryStatus {
+        let snap_path = self.data_dir.as_ref().map(|d| crate::snapshot::snapshot_path(d));
+        let (exists, saved_at, trigger) = match &snap_path {
+            Some(p) if p.exists() => {
+                let meta = fs::read_to_string(p)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<crate::snapshot::SignedChatSnapshot>(&raw).ok());
+                (
+                    true,
+                    meta.as_ref().map(|m| m.saved_at_ms),
+                    meta.map(|m| m.trigger),
+                )
+            }
+            _ => (false, None, None),
+        };
+        crate::snapshot::RecoveryStatus {
+            auto_recovery: self.auto_recovery,
+            mode: if self.auto_recovery {
+                "auto-recovery".to_string()
+            } else {
+                "volatile".to_string()
+            },
+            data_dir: self.data_dir.as_ref().map(|d| d.display().to_string()),
+            snapshot_path: snap_path.as_ref().map(|p| p.display().to_string()),
+            snapshot_exists: exists,
+            snapshot_saved_at_ms: saved_at,
+            snapshot_trigger: trigger,
+            restored_from_snapshot: self.restored_from_snapshot,
+            restored_message_count: self.restored_message_count,
+            last_snapshot_error: self.last_snapshot_error.clone(),
+            startup_recovery_error: self.startup_recovery_error.clone(),
+            channel_count: self.channels.len(),
+            message_count: self.message_count(),
+            sole_admin_policy:
+                "Only the sole root-certificate host admin may save, export, or change chat recovery."
+                    .to_string(),
+        }
+    }
+
+    /// Signed host-admin action: turn Auto-Recovery ON or OFF. Turning ON writes a
+    /// signed snapshot of the current chat immediately; turning OFF stops automatic
+    /// disk snapshots (an existing snapshot is kept until cleared explicitly).
+    pub fn set_auto_recovery(&mut self, enabled: bool) -> Result<crate::snapshot::RecoveryStatus, EngineError> {
+        let dir = self.require_data_dir()?;
+        crate::snapshot::write_signed_settings(
+            &crate::snapshot::settings_path(&dir),
+            &self.identity,
+            enabled,
+        )
+        .map_err(|e| EngineError::new("RECOVERY_SETTINGS_WRITE_FAILED", e))?;
+        self.auto_recovery = enabled;
+        if enabled {
+            self.startup_recovery_error = None;
+            self.write_snapshot("auto")?;
+        }
+        Ok(self.recovery_status())
+    }
+
+    /// Manual Save Snapshot: writes a root-key-signed snapshot on demand even when
+    /// Auto-Recovery is OFF.
+    pub fn save_snapshot_manual(&mut self) -> Result<crate::snapshot::RecoveryStatus, EngineError> {
+        self.write_snapshot("manual")?;
+        Ok(self.recovery_status())
+    }
+
+    /// Clear Disk Snapshot: wipes chat-snapshot.json from the container data dir.
+    pub fn clear_disk_snapshot(&mut self) -> Result<(bool, crate::snapshot::RecoveryStatus), EngineError> {
+        let dir = self.require_data_dir()?;
+        let p = crate::snapshot::snapshot_path(&dir);
+        let existed = p.exists();
+        if existed {
+            fs::remove_file(&p).map_err(|e| {
+                EngineError::new("SNAPSHOT_CLEAR_FAILED", format!("Failed to remove snapshot: {}", e))
+            })?;
+        }
+        // Remove any leftover atomic-write temp files.
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with(".chat-snapshot.json.") && name.ends_with(".tmp") {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+        self.restored_from_snapshot = false;
+        Ok((existed, self.recovery_status()))
+    }
+
+    pub fn export_chat(&self, format: &str) -> Result<crate::snapshot::ChatExport, EngineError> {
+        crate::snapshot::export_chat(
+            &self.identity.certificate,
+            &self.host_nick,
+            &self.channels,
+            &self.banned_nicks,
+            &self.muted_nicks,
+            self.auto_recovery,
+            format,
+        )
     }
 }

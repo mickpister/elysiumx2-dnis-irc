@@ -40,6 +40,25 @@ fn main() {
 
     let mut engine = IrcEngine::new(identity, state_dir.as_deref());
 
+    // Wizard default: DNIS_IRC_AUTO_RECOVERY=1 turns Auto-Recovery ON only when the
+    // host admin has never stored a signed recovery preference yet.
+    let want_auto = std::env::var("DNIS_IRC_AUTO_RECOVERY")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+        .unwrap_or(false);
+    if want_auto {
+        if let Some(dir) = &state_dir {
+            if !dir.join("chat-recovery.json").exists() {
+                if let Err(e) = engine.set_auto_recovery(true) {
+                    eprintln!("Could not enable Auto-Recovery from DNIS_IRC_AUTO_RECOVERY: {}", e.message);
+                }
+            }
+        }
+    }
+    let recovery = engine.recovery_status();
+    if let Some(err) = &recovery.startup_recovery_error {
+        eprintln!("Chat recovery warning: {}", err);
+    }
+
     if info_only || !serve_rpc {
         let info = serde_json::json!({
             "certificate": engine.certificate(),

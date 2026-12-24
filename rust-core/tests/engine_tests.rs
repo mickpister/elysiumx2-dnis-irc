@@ -301,7 +301,7 @@ fn rate_limiting_blocks_flood_senders() {
 }
 
 #[test]
-fn channel_and_message_persistence_and_reactions_and_search() {
+fn volatile_default_reactions_and_search_do_not_persist_across_restart() {
     let dir = temp_dir("persist-state");
     let id = HostIdentity::load_or_generate(&dir, "vault").unwrap();
     {
@@ -315,11 +315,13 @@ fn channel_and_message_persistence_and_reactions_and_search() {
         assert_eq!(reacted.reactions.get("🔥").unwrap(), &vec!["erin".to_string()]);
     }
 
-    // Reload from disk
+    // Volatile by default: a fresh instance does not reload unsaved history.
+    assert!(!dir.join("irc_state.json").exists());
+    assert!(!dir.join("chat-snapshot.json").exists());
     let engine2 = IrcEngine::new(id, Some(&dir));
+    assert!(!engine2.auto_recovery_enabled());
     let matches = engine2.search_messages("portal", Some("#general"));
-    assert_eq!(matches.len(), 1);
-    assert_eq!(matches[0].reactions.get("🔥").unwrap(), &vec!["erin".to_string()]);
+    assert_eq!(matches.len(), 0);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -348,4 +350,160 @@ fn rpc_handler_rejects_admin_delegation_and_serves_identity() {
     );
     assert!(!bad.ok);
     assert_eq!(bad.error.unwrap().code, "SUBORDINATE_ADMIN_FORBIDDEN");
+}
+
+fn snapshot_file(dir: &std::path::Path) -> PathBuf {
+    dir.join("chat-snapshot.json")
+}
+
+#[test]
+fn volatile_default_does_not_reload_without_snapshot() {
+    let dir = temp_dir("volatile");
+    let id = HostIdentity::load_or_generate(&dir, "vol").unwrap();
+    {
+        let mut engine = IrcEngine::new(id.clone(), Some(&dir));
+        assert!(!engine.auto_recovery_enabled());
+        assert_eq!(engine.recovery_status().mode, "volatile");
+        engine.send_message("#general", "alice", "volatile hello", false).unwrap();
+    }
+    assert!(!snapshot_file(&dir).exists(), "no snapshot may be written while Auto-Recovery is OFF");
+    let engine2 = IrcEngine::new(id.clone(), Some(&dir));
+    assert!(engine2.search_messages("volatile", None).is_empty());
+    assert!(!engine2.recovery_status().restored_from_snapshot);
+
+    // Manual save works while OFF, but is NOT reloaded on restart while OFF.
+    {
+        let mut engine = IrcEngine::new(id.clone(), Some(&dir));
+        engine.send_message("#general", "bob", "manual save me", false).unwrap();
+        let st = engine.save_snapshot_manual().unwrap();
+        assert!(st.snapshot_exists);
+        assert_eq!(st.snapshot_trigger.as_deref(), Some("manual"));
+    }
+    let engine3 = IrcEngine::new(id, Some(&dir));
+    assert!(engine3.search_messages("manual", None).is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn auto_recovery_on_writes_root_signed_snapshot_and_reloads_across_restart() {
+    let dir = temp_dir("autorecover");
+    let id = HostIdentity::load_or_generate(&dir, "recover").unwrap();
+    {
+        let mut engine = IrcEngine::new(id.clone(), Some(&dir));
+        let st = engine.set_auto_recovery(true).unwrap();
+        assert!(st.auto_recovery);
+        let (msg, _) = engine
+            .send_message("#general", "carol", "persist https://example.org/chat 🚀", false)
+            .unwrap();
+        engine.toggle_reaction("#general", &msg.id, "dave", "👍").unwrap();
+        engine.send_message("#announcements", "host_recover", "host note", true).unwrap();
+    }
+    let raw = fs::read_to_string(snapshot_file(&dir)).unwrap();
+    let snap: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(snap["format"], "elysiumx2-dnis-irc-chat-snapshot");
+    assert_eq!(snap["signer_pubkey_hex"], id.certificate.public_key_hex);
+    assert_eq!(snap["signature_hex"].as_str().unwrap().len(), 128);
+    assert_eq!(snap["host_address"], id.certificate.address);
+    let leftovers: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty());
+
+    // Fresh core instance restart reloads verified snapshot + keeps Auto-Recovery ON.
+    let mut engine2 = IrcEngine::new(id.clone(), Some(&dir));
+    assert!(engine2.auto_recovery_enabled());
+    let st = engine2.recovery_status();
+    assert!(st.restored_from_snapshot);
+    assert!(st.startup_recovery_error.is_none());
+    let hits = engine2.search_messages("persist", Some("#general"));
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].sender, "carol");
+    assert_eq!(hits[0].reactions.get("👍").unwrap(), &vec!["dave".to_string()]);
+    assert_eq!(engine2.search_messages("host note", Some("#announcements")).len(), 1);
+
+    // Turning OFF stops automatic snapshots; clearing wipes the file.
+    engine2.set_auto_recovery(false).unwrap();
+    let before = fs::read_to_string(snapshot_file(&dir)).unwrap();
+    engine2.send_message("#general", "erin", "after off", false).unwrap();
+    assert_eq!(fs::read_to_string(snapshot_file(&dir)).unwrap(), before);
+    let (cleared, st) = engine2.clear_disk_snapshot().unwrap();
+    assert!(cleared);
+    assert!(!st.snapshot_exists);
+    let engine3 = IrcEngine::new(id, Some(&dir));
+    assert!(!engine3.auto_recovery_enabled());
+    assert!(engine3.search_messages("persist", None).is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tampered_snapshot_signature_is_rejected_fail_closed() {
+    let dir = temp_dir("tamper");
+    let id = HostIdentity::load_or_generate(&dir, "tamper").unwrap();
+    {
+        let mut engine = IrcEngine::new(id.clone(), Some(&dir));
+        engine.set_auto_recovery(true).unwrap();
+        engine.send_message("#general", "frank", "genuine message", false).unwrap();
+    }
+    // Tamper with message content while keeping the original signature.
+    let raw = fs::read_to_string(snapshot_file(&dir)).unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let msgs = v["state"]["channels"]["#general"]["messages"].as_array_mut().unwrap();
+    msgs[0]["body"] = json!("forged injected message");
+    fs::write(snapshot_file(&dir), serde_json::to_string_pretty(&v).unwrap()).unwrap();
+
+    let engine2 = IrcEngine::new(id.clone(), Some(&dir));
+    let st = engine2.recovery_status();
+    assert!(!st.restored_from_snapshot);
+    assert!(st.startup_recovery_error.is_some(), "tampered snapshot must be reported");
+    assert!(engine2.search_messages("forged", None).is_empty());
+    assert!(engine2.search_messages("genuine", None).is_empty());
+
+    // Tampering with the signature itself is also rejected.
+    let mut v2: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let sig = v2["signature_hex"].as_str().unwrap().to_string();
+    let flipped = if sig.starts_with('0') { format!("1{}", &sig[1..]) } else { format!("0{}", &sig[1..]) };
+    v2["signature_hex"] = json!(flipped);
+    fs::write(snapshot_file(&dir), serde_json::to_string_pretty(&v2).unwrap()).unwrap();
+    let engine3 = IrcEngine::new(id.clone(), Some(&dir));
+    assert!(!engine3.recovery_status().restored_from_snapshot);
+    assert!(engine3.search_messages("genuine", None).is_empty());
+
+    // Verification against a different root key is rejected.
+    let other = HostIdentity::generate("tamper");
+    fs::write(snapshot_file(&dir), &raw).unwrap();
+    let foreign = dnis_irc_core::snapshot::read_and_verify_snapshot(
+        &snapshot_file(&dir),
+        &other.public_key_bytes(),
+        &other.certificate.address,
+    );
+    assert!(foreign.is_err());
+    let ok = dnis_irc_core::snapshot::read_and_verify_snapshot(
+        &snapshot_file(&dir),
+        &id.public_key_bytes(),
+        &id.certificate.address,
+    );
+    assert!(ok.is_ok());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_chat_json_txt_md_include_speakers_links_and_reactions() {
+    let mut engine = IrcEngine::new(HostIdentity::generate("export"), None);
+    let (msg, _) = engine
+        .send_message("#general", "gina", "see https://example.org/a and dnis://site.abc123 :fire:", false)
+        .unwrap();
+    engine.toggle_reaction("#general", &msg.id, "hank", "🔥").unwrap();
+    let j = engine.export_chat("json").unwrap();
+    let v: serde_json::Value = serde_json::from_str(&j.content).unwrap();
+    assert_eq!(v["message_count"], 1);
+    assert!(v["speakers"].as_array().unwrap().iter().any(|s| s == "gina"));
+    let ch = v["channels"].as_array().unwrap().iter().find(|c| c["name"] == "#general").unwrap();
+    assert_eq!(ch["messages"][0]["hyperlinks"].as_array().unwrap().len(), 2);
+    let t = engine.export_chat("txt").unwrap();
+    assert!(t.content.contains("<gina>") && t.content.contains("🔥 (hank)"));
+    let m = engine.export_chat("md").unwrap();
+    assert!(m.content.contains("**gina**"));
+    assert!(engine.export_chat("exe").is_err());
 }
