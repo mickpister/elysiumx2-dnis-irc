@@ -34,10 +34,13 @@ test("live Rust core + Node.js end-to-end messaging, hyperlinks, emojis, reactio
       body: JSON.stringify({ nick: "alice" })
     });
     assert.equal(joinRes.status, 200);
+    const aliceSession = (await joinRes.json()).session_token;
+    assert.ok(aliceSession && aliceSession.length === 64);
+    const aliceHeaders = { "Content-Type": "application/json", "X-Chat-Session": aliceSession };
 
     const msgRes = await fetch(baseUrl + "/api/messages", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: aliceHeaders,
       body: JSON.stringify({
         channel: "#general",
         sender: "alice",
@@ -55,7 +58,7 @@ test("live Rust core + Node.js end-to-end messaging, hyperlinks, emojis, reactio
     // 3. Emoji reactions & search
     const reactRes = await fetch(baseUrl + "/api/reactions", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: aliceHeaders,
       body: JSON.stringify({
         channel: "#general",
         message_id: msgData.message.id,
@@ -80,7 +83,7 @@ test("live Rust core + Node.js end-to-end messaging, hyperlinks, emojis, reactio
     assert.equal(unauthMod.status, 403);
     assert.equal((await unauthMod.json()).code, "UNAUTHORIZED_NOT_ROOT_ADMIN");
 
-    // 5. Wrong host secret fails auth
+    // 5. Legacy plaintext unlock tokens are rejected
     const badAuth = await fetch(baseUrl + "/api/host/auth", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -88,11 +91,15 @@ test("live Rust core + Node.js end-to-end messaging, hyperlinks, emojis, reactio
     });
     assert.equal(badAuth.status, 403);
 
-    // 6. Valid host secret authenticates via Ed25519 challenge-response
+    // 6. Root-certificate challenge-response: server nonce + local root-key signature (loopback helper)
+    const chRes = await fetch(baseUrl + "/api/host/challenge");
+    assert.equal(chRes.status, 200);
+    const chData = await chRes.json();
+    assert.equal(chData.ttl_ms, 60000);
     const goodAuth = await fetch(baseUrl + "/api/host/auth", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ secret: instance.hostAuthSecret })
+      body: JSON.stringify({ challenge: chData.challenge, use_local_root_key: true })
     });
     assert.equal(goodAuth.status, 200);
     const authData = await goodAuth.json();
@@ -135,7 +142,7 @@ test("live Rust core + Node.js end-to-end messaging, hyperlinks, emojis, reactio
 
     const slashRes = await fetch(baseUrl + "/api/messages", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: aliceHeaders,
       body: JSON.stringify({ channel: "#general", sender: "alice", body: "/op alice" })
     });
     assert.equal(slashRes.status, 403);

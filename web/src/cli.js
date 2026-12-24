@@ -4,7 +4,7 @@ import { createIrcServer } from "./server.js";
 
 const host = process.env.HOST || "127.0.0.1";
 const port = Number(process.env.PORT || 17780);
-const label = process.env.DNIS_IRC_LABEL || "elysium-hub";
+const label = process.env.DNIS_IRC_LABEL || undefined;
 const stateDir = process.env.DNIS_IRC_STATE_DIR || path.resolve(process.cwd(), ".dnis-irc-state");
 
 const instance = createIrcServer({ host, port, label, stateDir });
@@ -18,7 +18,7 @@ console.log("  Public DNIS Address : " + identity.certificate.address);
 console.log("  Root Cert SHA3-256  : " + identity.certificate.cert_fingerprint_sha3_256);
 console.log("  Sole Host Admin     : " + identity.host_nick + " (NO subordinate admins allowed)");
 console.log("  Local Web UI        : " + url);
-console.log("  Host Unlock Token   : " + instance.hostAuthSecret);
+console.log("  Host Auth           : root-certificate challenge-response (GET /api/host/challenge + Ed25519 signature)");
 console.log("==============================================================");
 
 const shutdown = async () => {

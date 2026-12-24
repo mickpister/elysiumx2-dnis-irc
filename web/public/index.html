@@ -36,7 +36,10 @@
       <aside class="sidebar sidebar-left">
         <div class="panel-header">
           <span>Channels</span>
-          <button id="new-channel-btn" class="btn-icon host-only hidden" title="Create channel (Host Root Admin only)">＋</button>
+          <span>
+            <button id="new-channel-btn" class="btn-icon host-only hidden" title="Create channel (Host Root Admin only)">＋</button>
+            <button id="delete-channel-btn" class="btn-icon host-only hidden" title="Delete active channel (Host Root Admin only)">🗑</button>
+          </span>
         </div>
         <ul id="channel-list" class="channel-list"></ul>
 
@@ -54,7 +57,9 @@
           <div class="nick-row">
             <input id="nick-input" type="text" maxlength="28" value="guest" />
             <button id="join-btn" class="btn btn-primary btn-sm">Join</button>
+            <button id="leave-btn" class="btn btn-ghost btn-sm" title="Leave chat (releases your nickname)">Leave</button>
           </div>
+          <div id="session-nick" class="composer-hint"></div>
         </div>
       </aside>
 
@@ -67,6 +72,7 @@
           <div class="channel-bar-actions host-only hidden">
             <button id="edit-topic-btn" class="btn btn-ghost btn-sm">✏️ Set Topic</button>
             <button id="lock-topic-btn" class="btn btn-ghost btn-sm">🔒 Lock Topic</button>
+            <button id="unlock-topic-btn" class="btn btn-ghost btn-sm">🔓 Unlock Topic</button>
           </div>
         </div>
 
@@ -105,6 +111,12 @@
           👑 Verified Host Root Admin = 1 max
         </div>
         <ul id="member-list" class="member-list"></ul>
+        <div id="moderation-lists" class="host-only hidden">
+          <div class="panel-header"><span>Banned</span></div>
+          <ul id="banned-list" class="member-list"></ul>
+          <div class="panel-header"><span>Muted</span></div>
+          <ul id="muted-list" class="member-list"></ul>
+        </div>
       </aside>
     </main>
   </div>
@@ -112,9 +124,11 @@
   <div id="host-modal" class="modal hidden" role="dialog" aria-modal="true">
     <div class="modal-card">
       <h2>🔑 Host Root-Certificate Unlock</h2>
-      <p>Enter the local Host Unlock Token printed by the ElysiumX² DNIS IRC server at startup to enable cryptographically signed host-only moderation controls.</p>
+      <p>Root-certificate challenge-response: the server issues a single-use nonce (valid 60 seconds) that must be signed by the container's Ed25519 root private key. Only the sole root-certificate host admin can unlock; subordinate admins do not exist.</p>
       <form id="host-auth-form">
-        <input id="host-secret-input" type="password" placeholder="Paste Host Unlock Token…" autocomplete="off" required />
+        <label for="host-signature-input">Ed25519 signature (hex) over <code>ELYSIUM-IRC-HOST-CHALLENGE|v1|&lt;nonce&gt;</code> — optional on this device:</label>
+        <input id="host-signature-input" type="text" placeholder="Paste signature hex, or leave empty to sign with this container's root key (local only)…" autocomplete="off" />
+        <p class="composer-hint" id="host-challenge-preview"></p>
         <div class="modal-actions">
           <button type="button" id="host-modal-cancel" class="btn btn-ghost">Cancel</button>
           <button type="submit" class="btn btn-primary">Verify Root Cert</button>
@@ -141,6 +155,7 @@
       </label>
       <div class="recovery-actions">
         <button type="button" id="save-snapshot-btn" class="btn btn-primary btn-sm">💾 Manual Save Snapshot</button>
+        <button type="button" id="restore-snapshot-btn" class="btn btn-outline btn-sm hidden">♻ Restore Saved Snapshot</button>
         <button type="button" id="clear-snapshot-btn" class="btn btn-ghost btn-sm">🧹 Clear Disk Snapshot</button>
       </div>
       <div class="recovery-export">
@@ -149,6 +164,12 @@
         <button type="button" class="btn btn-outline btn-sm export-btn" data-format="txt">⬇ TXT</button>
         <button type="button" class="btn btn-outline btn-sm export-btn" data-format="md">⬇ Markdown</button>
       </div>
+      <p id="saved-snapshot-notice" class="recovery-help hidden"></p>
+      <p class="recovery-help" id="clear-snapshot-note">
+        <strong>Manual Save Snapshot</strong> writes a root-key-signed <code>chat-snapshot.json</code> even while Auto-Recovery is OFF; after a restart it is <em>not</em> auto-loaded, but <strong>Restore Saved Snapshot</strong> loads it on demand.
+        Turning Auto-Recovery ON while live chat is empty restores a valid saved snapshot instead of overwriting it.
+        <strong>Clear Disk Snapshot</strong> permanently deletes the saved snapshot; while Auto-Recovery is ON, the next chat change immediately writes a new snapshot of the current live chat.
+      </p>
       <pre id="recovery-details" class="recovery-details"></pre>
       <div class="modal-actions">
         <button type="button" id="recovery-close-btn" class="btn btn-ghost">Close</button>

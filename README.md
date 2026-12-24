@@ -71,8 +71,17 @@ npm start
 | `DNIS_IRC_STATE_DIR` | `./.dnis-irc-state` | Container data directory for the root identity, signed `chat-recovery.json`, and the signed `chat-snapshot.json` |
 | `DNIS_IRC_AUTO_RECOVERY` | `0` | Set `1` to enable Auto-Recovery on first start (only if the host admin has not saved a recovery preference yet) |
 | `DNIS_IRC_CORE_BIN` | auto-detected | Optional explicit path to compiled `dnis-irc-core` binary |
+| `DNIS_IRC_KEYS_DIR` | `<state-dir>/../keys` when the container layout exists | Wizard root-key directory (`host_root_private_key.pem`, `host_root_cert.pem`); also `--keys-dir` |
 
 ---
+
+## Root-Key Handoff, Host Authentication, Sessions & DNIS Service Descriptor
+
+- **Unified root key:** the core loads the wizard's `keys/host_root_private_key.pem` (PKCS#8 Ed25519). If `keys/host_root_cert.pem` (SPKI or X.509) carries a different public key, or `data/host_root_identity.json` holds a different key, the core refuses to start (fail closed). With no PEM key, a fresh identity is generated and its public SPKI cert is exported to `keys/host_root_cert.pem`. `container.json` supplies `label`, `port`, and `autoRecovery` defaults (env/CLI override), and a `hostAddress` that differs from the canonical `elysium-irc://<label>.<id>` aborts startup.
+- **Host authentication:** `GET /api/host/challenge` issues a single-use nonce (60 s TTL). `POST /api/host/auth` requires that nonce plus an Ed25519 signature over `ELYSIUM-IRC-HOST-CHALLENGE|v1|<nonce>` by the root key. Replayed, expired, or client-chosen nonces are rejected. Plaintext unlock tokens no longer exist and nothing secret is logged. On loopback only, the UI may ask the daemon to sign the issued challenge with the local container root key (`use_local_root_key: true`). The signing helper refuses any challenge the core did not issue.
+- **Session-bound nicknames:** `/api/join` returns `session_token`; messages, reactions, and `/api/part` use the `X-Chat-Session` header and the nickname bound to that session. A differing client-supplied nickname is rejected (`NICK_SPOOFING_FORBIDDEN`).
+- **Moderation:** banned and muted users cannot react; a locked topic cannot be changed until it is unlocked (`TOPIC_LOCKED`).
+- **DNIS sub-protocol descriptor:** `GET /api/dnis-service` returns the irc / elysium-irc service descriptor with hostAddress, rootPublicKeyHex, port, status online, containerLabel, and soleAdminEnforced true, for the unified DNIS protocol router.
 
 ## Immersive Client Features
 
@@ -90,6 +99,7 @@ Only the sole root-certificate host admin (after **Host Root Unlock**) sees **Ch
 - **Volatile by default (Auto-Recovery OFF):** chat history lives in memory only; a restart or intermittent drop clears unsaved history.
 - **Auto-Recovery (Container Snapshot) ON:** the Rust core atomically writes a root-key-signed `chat-snapshot.json` (channels, messages, speakers, timestamps, hyperlinks, reactions) into the container data dir on every change and verifies + reloads it on startup. A tampered snapshot is rejected fail-closed and never loaded.
 - **Manual Save Snapshot** writes a signed snapshot on demand; **Clear Disk Snapshot** wipes it.
+- With Auto-Recovery OFF, a valid saved snapshot is **not** auto-loaded on restart, but `/api/admin/recovery` reports `savedSnapshotAvailable: true` and the host sees **Restore Saved Snapshot** (`POST /api/admin/restore-snapshot`). Turning Auto-Recovery ON while live chat is empty restores the saved snapshot instead of overwriting it.
 - **Export Chat** downloads the full archive as JSON, TXT, or Markdown: `GET /api/admin/export-chat?format=json|txt|md` (host session required).
 
 ## IRC Wizard Complete Script (isolated IRC container)

@@ -82,7 +82,18 @@ function mapErrorStatus(err) {
       case "USER_BANNED":
       case "USER_MUTED":
       case "HOST_NICK_RESERVED":
+      case "SESSION_REQUIRED":
+      case "NICK_SPOOFING_FORBIDDEN":
+      case "CHALLENGE_REPLAYED":
+      case "CHALLENGE_EXPIRED":
+      case "CHALLENGE_UNKNOWN":
         return 403;
+      case "TOPIC_LOCKED":
+        return 409;
+      case "SNAPSHOT_INVALID":
+        return 422;
+      case "NO_SAVED_SNAPSHOT":
+        return 404;
       case "RATE_LIMITED":
         return 429;
       case "NO_DATA_DIR":
@@ -106,11 +117,62 @@ export function createIrcServer(options = {}) {
   const bridge = new RustCoreBridge({
     binPath: options.binPath,
     label: options.label || "elysium-hub",
-    stateDir: options.stateDir || null
+    stateDir: options.stateDir || null,
+    keysDir: options.keysDir || null
   });
 
-  const hostAuthSecret = options.hostAuthSecret || crypto.randomBytes(24).toString("hex");
   const hostSessions = new Set();
+  // Per-browser chat sessions: session token -> bound nickname (lowercase key + display nick).
+  const chatSessions = new Map();
+  const CHAT_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+  let cachedHostNick = null;
+
+  async function hostNick() {
+    if (!cachedHostNick) {
+      const idData = await bridge.call("get_identity");
+      cachedHostNick = idData.host_nick;
+    }
+    return cachedHostNick;
+  }
+
+  function chatSessionOf(req) {
+    const token = req.headers["x-chat-session"];
+    if (typeof token !== "string") return null;
+    const s = chatSessions.get(token);
+    if (!s) return null;
+    if (Date.now() - s.created > CHAT_SESSION_TTL_MS) {
+      chatSessions.delete(token);
+      return null;
+    }
+    return { token, ...s };
+  }
+
+  // Resolve the acting nickname strictly from the server-side session binding.
+  // A client-supplied nickname that differs from the bound one is rejected.
+  async function resolveActor(req, claimedNick) {
+    if (isAuthenticatedHost(req)) {
+      return { nick: await hostNick(), asHost: true, session: null };
+    }
+    const session = chatSessionOf(req);
+    if (!session) {
+      throw Object.assign(new Error("Join with a nickname first: a chat session token (X-Chat-Session) is required."), {
+        statusCode: 403,
+        code: "SESSION_REQUIRED"
+      });
+    }
+    if (typeof claimedNick === "string" && claimedNick.trim() && claimedNick.trim().toLowerCase() !== session.nick.toLowerCase()) {
+      throw Object.assign(new Error("Nickname '" + claimedNick.trim() + "' is not bound to this chat session (spoofing blocked)."), {
+        statusCode: 403,
+        code: "NICK_SPOOFING_FORBIDDEN"
+      });
+    }
+    return { nick: session.nick, asHost: false, session };
+  }
+
+  function isLoopback(req) {
+    const a = req.socket.remoteAddress || "";
+    return a === "127.0.0.1" || a === "::1" || a === "::ffff:127.0.0.1";
+  }
   const sseClients = new Set();
 
   function broadcastEvent(type, data) {
@@ -146,6 +208,25 @@ export function createIrcServer(options = {}) {
         sseClients.add(res);
         req.on("close", () => sseClients.delete(res));
         return;
+      }
+
+      if (method === "GET" && pathname === "/api/dnis-service") {
+        const addr = server.address();
+        const actualPort = addr && typeof addr === "object" ? addr.port : port;
+        const d = await bridge.call("get_dnis_service", { port: actualPort });
+        return sendJson(res, 200, d);
+      }
+
+      if (method === "GET" && pathname === "/api/moderation-lists") {
+        if (!isAuthenticatedHost(req)) {
+          return sendJson(res, 403, {
+            ok: false,
+            code: "UNAUTHORIZED_NOT_ROOT_ADMIN",
+            message: "Only the sole root-certificate host admin may view ban/mute lists."
+          });
+        }
+        const d = await bridge.call("list_moderation_lists");
+        return sendJson(res, 200, d);
       }
 
       if (method === "GET" && pathname === "/api/identity") {
@@ -192,28 +273,40 @@ export function createIrcServer(options = {}) {
       if (method === "POST" && pathname === "/api/join") {
         const body = await readJsonBody(req);
         const asHost = isAuthenticatedHost(req);
+        const previous = chatSessionOf(req);
+        const requestedNick = asHost ? await hostNick() : String(body.nick || "");
         const data = await bridge.call("join_user", {
-          nick: body.nick || "",
+          nick: requestedNick,
           as_verified_host: asHost
         });
-        broadcastEvent("presence", { users: data.users });
-        return sendJson(res, 200, data);
+        // Re-joining on the same browser session releases the previous nickname binding.
+        if (previous && previous.nick.toLowerCase() !== data.user.nick.toLowerCase() && !previous.asHost) {
+          try { await bridge.call("part_user", { nick: previous.nick }); } catch {}
+        }
+        const token = previous ? previous.token : crypto.randomBytes(32).toString("hex");
+        chatSessions.set(token, { nick: data.user.nick, asHost, created: Date.now() });
+        const fresh = await bridge.call("list_channels");
+        broadcastEvent("presence", { users: fresh.users });
+        return sendJson(res, 200, { ...data, users: fresh.users, session_token: token, nick: data.user.nick });
       }
 
       if (method === "POST" && pathname === "/api/part") {
         const body = await readJsonBody(req);
-        const data = await bridge.call("part_user", { nick: body.nick || "" });
+        const actor = await resolveActor(req, body.nick);
+        const data = await bridge.call("part_user", { nick: actor.nick });
+        if (actor.session) chatSessions.delete(actor.session.token);
         broadcastEvent("presence", { users: data.users });
-        return sendJson(res, 200, data);
+        return sendJson(res, 200, { ...data, parted: actor.nick });
       }
 
       if (method === "POST" && pathname === "/api/messages") {
         const body = await readJsonBody(req);
-        const asHost = isAuthenticatedHost(req);
+        const actor = await resolveActor(req, body.sender);
+        const asHost = actor.asHost;
         const expandedBody = expandShortcodes(body.body || "");
         const data = await bridge.call("send_message", {
           channel: body.channel || "#general",
-          sender: body.sender || "",
+          sender: actor.nick,
           body: expandedBody,
           as_verified_host: asHost
         });
@@ -224,10 +317,11 @@ export function createIrcServer(options = {}) {
 
       if (method === "POST" && pathname === "/api/reactions") {
         const body = await readJsonBody(req);
+        const actor = await resolveActor(req, body.nick);
         const data = await bridge.call("toggle_reaction", {
           channel: body.channel || "#general",
           message_id: body.message_id || "",
-          nick: body.nick || "",
+          nick: actor.nick,
           emoji: body.emoji || ""
         });
         const enriched = enrichMessage(data.message);
@@ -235,35 +329,68 @@ export function createIrcServer(options = {}) {
         return sendJson(res, 200, { message: enriched });
       }
 
+      // Root-certificate host authentication: server-issued single-use nonce + Ed25519 signature.
+      if (method === "GET" && pathname === "/api/host/challenge") {
+        const ch = await bridge.call("issue_host_challenge");
+        return sendJson(res, 200, {
+          ok: true,
+          ...ch,
+          local_root_key_signing_available: isLoopback(req)
+        });
+      }
+
       if (method === "POST" && pathname === "/api/host/auth") {
         const body = await readJsonBody(req);
-        let verified = false;
-
-        if (typeof body.secret === "string" && body.secret.length === hostAuthSecret.length) {
-          const a = Buffer.from(body.secret, "utf8");
-          const b = Buffer.from(hostAuthSecret, "utf8");
-          if (crypto.timingSafeEqual(a, b)) {
-            const challenge = crypto.randomBytes(16).toString("hex");
-            const signed = await bridge.call("sign_host_challenge", { challenge });
-            const check = await bridge.call("verify_host_challenge", {
-              challenge,
-              signature_hex: signed.signature_hex
-            });
-            verified = Boolean(check.verified);
-          }
-        } else if (typeof body.challenge === "string" && typeof body.signature_hex === "string") {
-          const check = await bridge.call("verify_host_challenge", {
-            challenge: body.challenge,
-            signature_hex: body.signature_hex
-          });
-          verified = Boolean(check.verified);
-        }
-
-        if (!verified) {
+        if (typeof body.secret !== "undefined") {
           return sendJson(res, 403, {
             ok: false,
             code: "UNAUTHORIZED_NOT_ROOT_ADMIN",
-            message: "Root-certificate host authentication failed."
+            message: "Plaintext host unlock tokens are no longer accepted. Use root-certificate challenge-response: GET /api/host/challenge, sign it with the root private key, then POST the challenge and signature."
+          });
+        }
+        if (typeof body.challenge !== "string" || !body.challenge.trim()) {
+          return sendJson(res, 400, {
+            ok: false,
+            code: "INVALID_PARAMS",
+            message: "challenge (from GET /api/host/challenge) is required"
+          });
+        }
+
+        let signatureHex = typeof body.signature_hex === "string" ? body.signature_hex.trim() : "";
+        let method_used = "root_cert_signature";
+        if (!signatureHex && body.use_local_root_key === true) {
+          // Optional local-only unlock helper: the daemon signs the issued challenge with the
+          // container root key, only for loopback callers. Nothing secret is ever logged.
+          if (!isLoopback(req)) {
+            return sendJson(res, 403, {
+              ok: false,
+              code: "UNAUTHORIZED_NOT_ROOT_ADMIN",
+              message: "Local root-key signing is only available to loopback clients."
+            });
+          }
+          try {
+            const signed = await bridge.call("sign_host_challenge", { challenge: body.challenge });
+            signatureHex = signed.signature_hex;
+            method_used = "local_root_key_challenge_response";
+          } catch (e) {
+            return sendJson(res, 403, {
+              ok: false,
+              code: e instanceof RustCoreError ? e.code : "UNAUTHORIZED_NOT_ROOT_ADMIN",
+              message: e?.message || "Root-certificate host authentication failed."
+            });
+          }
+        }
+        if (!signatureHex) {
+          return sendJson(res, 400, { ok: false, code: "INVALID_PARAMS", message: "signature_hex is required" });
+        }
+
+        try {
+          await bridge.call("verify_host_challenge", { challenge: body.challenge, signature_hex: signatureHex });
+        } catch (e) {
+          return sendJson(res, 403, {
+            ok: false,
+            code: e instanceof RustCoreError ? e.code : "UNAUTHORIZED_NOT_ROOT_ADMIN",
+            message: "Root-certificate host authentication failed: " + (e?.message || "")
           });
         }
 
@@ -274,7 +401,8 @@ export function createIrcServer(options = {}) {
           ok: true,
           host_session: sessionToken,
           host_nick: idData.host_nick,
-          certificate: idData.certificate
+          certificate: idData.certificate,
+          auth_method: method_used
         });
       }
 
@@ -310,7 +438,7 @@ export function createIrcServer(options = {}) {
       }
 
       // ---- Host Admin: Chat History & Recovery (sole root-certificate host only) ----
-      if (pathname.startsWith("/api/admin/") && ["/api/admin/recovery", "/api/admin/auto-recovery", "/api/admin/save-snapshot", "/api/admin/clear-snapshot", "/api/admin/export-chat"].includes(pathname)) {
+      if (pathname.startsWith("/api/admin/") && ["/api/admin/recovery", "/api/admin/auto-recovery", "/api/admin/save-snapshot", "/api/admin/clear-snapshot", "/api/admin/export-chat", "/api/admin/restore-snapshot"].includes(pathname)) {
         if (!isAuthenticatedHost(req)) {
           return sendJson(res, 403, {
             ok: false,
@@ -336,6 +464,14 @@ export function createIrcServer(options = {}) {
 
         if (method === "POST" && pathname === "/api/admin/save-snapshot") {
           const status = await bridge.call("save_snapshot");
+          return sendJson(res, 200, { ok: true, status });
+        }
+
+        if (method === "POST" && pathname === "/api/admin/restore-snapshot") {
+          const status = await bridge.call("restore_snapshot");
+          const channelsData = await bridge.call("list_channels");
+          broadcastEvent("recovery", { status, restored: true });
+          broadcastEvent("moderation", { channels: channelsData.channels, users: channelsData.users });
           return sendJson(res, 200, { ok: true, status });
         }
 
@@ -395,7 +531,7 @@ export function createIrcServer(options = {}) {
       const status = mapErrorStatus(err);
       return sendJson(res, status, {
         ok: false,
-        code: err instanceof RustCoreError ? err.code : "SERVER_ERROR",
+        code: err instanceof RustCoreError ? err.code : (err && typeof err.code === "string" ? err.code : "SERVER_ERROR"),
         message: err?.message || "Internal server error"
       });
     }
@@ -406,7 +542,6 @@ export function createIrcServer(options = {}) {
   return {
     server,
     bridge,
-    hostAuthSecret,
     get url() {
       return actualUrl;
     },

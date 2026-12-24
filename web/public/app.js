@@ -4,8 +4,11 @@ const state = {
   users: [],
   activeChannel: "#general",
   messages: [],
-  nick: "guest",
+  nick: sessionStorage.getItem("dnis-irc-chat-nick") || "guest",
   hostSession: null,
+  chatSession: sessionStorage.getItem("dnis-irc-chat-session") || null,
+  banned: [],
+  muted: [],
   emojiCategories: [],
   activeEmojiCat: "smileys"
 };
@@ -15,6 +18,7 @@ const $ = (id) => document.getElementById(id);
 function headers(extra = {}) {
   const h = { "Content-Type": "application/json", ...extra };
   if (state.hostSession) h["X-Host-Session"] = state.hostSession;
+  if (state.chatSession) h["X-Chat-Session"] = state.chatSession;
   return h;
 }
 
@@ -246,7 +250,9 @@ async function runModeration(action, params = {}) {
     });
     showToast("✅ " + res.result.summary);
     await refreshChannels();
+    if (!state.channels.some((c) => c.name === state.activeChannel)) state.activeChannel = "#general";
     await selectChannel(state.activeChannel);
+    refreshModerationLists();
   } catch (err) {
     showToast(err.message, true);
   }
@@ -313,9 +319,13 @@ function setupEventListeners() {
     const nick = $("nick-input").value.trim();
     if (!nick) return;
     try {
-      await api("/api/join", { method: "POST", body: JSON.stringify({ nick }) });
-      state.nick = nick;
-      showToast("Joined as " + nick);
+      const res = await api("/api/join", { method: "POST", body: JSON.stringify({ nick }) });
+      state.chatSession = res.session_token;
+      sessionStorage.setItem("dnis-irc-chat-session", res.session_token);
+      sessionStorage.setItem("dnis-irc-chat-nick", res.nick || nick);
+      state.nick = res.nick || nick;
+      $("session-nick").textContent = "Session-bound nickname: " + state.nick;
+      showToast("Joined as " + state.nick);
       await refreshChannels();
     } catch (err) {
       showToast(err.message, true);
@@ -411,27 +421,46 @@ function setupEventListeners() {
     box.classList.remove("hidden");
   });
 
-  // Host Root Auth Modal
+  $("leave-btn").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/part", { method: "POST", body: "{}" });
+      state.chatSession = null;
+      sessionStorage.removeItem("dnis-irc-chat-session");
+      sessionStorage.removeItem("dnis-irc-chat-nick");
+      state.nick = "guest";
+      $("session-nick").textContent = "";
+      showToast("👋 Left chat" + (res.parted ? " as " + res.parted : ""));
+      await refreshChannels();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  // Host Root Auth Modal (root-certificate challenge-response)
   $("host-auth-btn").addEventListener("click", () => {
     $("host-modal").classList.remove("hidden");
-    $("host-secret-input").focus();
+    $("host-signature-input").focus();
   });
   $("host-modal-cancel").addEventListener("click", () => $("host-modal").classList.add("hidden"));
   $("host-auth-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
-      const res = await api("/api/host/auth", {
-        method: "POST",
-        body: JSON.stringify({ secret: $("host-secret-input").value.trim() })
-      });
+      const ch = await api("/api/host/challenge");
+      $("host-challenge-preview").textContent = "Challenge nonce: " + ch.challenge;
+      const sig = $("host-signature-input").value.trim();
+      const payload = sig
+        ? { challenge: ch.challenge, signature_hex: sig }
+        : { challenge: ch.challenge, use_local_root_key: true };
+      const res = await api("/api/host/auth", { method: "POST", body: JSON.stringify(payload) });
       state.hostSession = res.host_session;
       state.nick = res.host_nick;
       $("nick-input").value = res.host_nick;
       $("host-modal").classList.add("hidden");
-      $("host-secret-input").value = "";
+      $("host-signature-input").value = "";
       updateHostUi();
-      renderUsers();
+      await refreshChannels();
       renderMessages();
+      refreshModerationLists();
       showToast("👑 Authenticated as Sole Host Root Admin (" + res.host_nick + ")");
     } catch (err) {
       showToast(err.message, true);
@@ -448,6 +477,18 @@ function setupEventListeners() {
   });
   $("lock-topic-btn").addEventListener("click", () => {
     runModeration("topic_lock", { channel: state.activeChannel });
+  });
+  $("unlock-topic-btn").addEventListener("click", () => {
+    runModeration("topic_unlock", { channel: state.activeChannel });
+  });
+  $("delete-channel-btn").addEventListener("click", async () => {
+    if (state.activeChannel === "#general") {
+      showToast("The default #general channel cannot be deleted", true);
+      return;
+    }
+    if (!window.confirm("Delete channel " + state.activeChannel + " and its messages?")) return;
+    await runModeration("channel_delete", { channel: state.activeChannel });
+    if (!state.channels.some((c) => c.name === state.activeChannel)) await selectChannel("#general");
   });
 
   // Keyboard shortcuts
@@ -469,6 +510,43 @@ function setupEventListeners() {
 }
 
 
+async function refreshModerationLists() {
+  if (!state.hostSession) return;
+  try {
+    const data = await api("/api/moderation-lists");
+    state.banned = data.banned_nicks || [];
+    state.muted = data.muted_nicks || [];
+  } catch {
+    return;
+  }
+  const fill = (ul, list, action, label) => {
+    ul.innerHTML = "";
+    if (!list.length) {
+      const li = document.createElement("li");
+      li.className = "member-item";
+      li.textContent = "none";
+      ul.appendChild(li);
+    }
+    for (const nick of list) {
+      const li = document.createElement("li");
+      li.className = "member-item";
+      const span = document.createElement("span");
+      span.textContent = nick;
+      const b = document.createElement("button");
+      b.className = "btn btn-ghost btn-sm";
+      b.textContent = label;
+      b.addEventListener("click", async () => {
+        await runModeration(action, { target: nick });
+        refreshModerationLists();
+      });
+      li.append(span, b);
+      ul.appendChild(li);
+    }
+  };
+  fill($("banned-list"), state.banned, "unban", "✅ Unban");
+  fill($("muted-list"), state.muted, "unmute", "🔊 Unmute");
+}
+
 // ---- Host Admin: Chat History & Recovery (sole root-certificate host only) ----
 function renderRecoveryStatus(st) {
   const on = Boolean(st.auto_recovery);
@@ -487,6 +565,20 @@ function renderRecoveryStatus(st) {
     "Restored on startup: " + (st.restored_from_snapshot ? "yes (" + st.restored_message_count + " messages)" : "no")
   ];
   if (st.snapshot_path) lines.push("Snapshot path: " + st.snapshot_path);
+  const avail = Boolean(st.savedSnapshotAvailable ?? st.saved_snapshot_available);
+  const restoreBtn = $("restore-snapshot-btn");
+  restoreBtn.classList.toggle("hidden", !(st.snapshot_exists && st.saved_snapshot_valid && !st.restored_from_snapshot));
+  const notice = $("saved-snapshot-notice");
+  if (avail) {
+    notice.textContent = "♻ A saved root-signed snapshot is available (" + st.saved_snapshot_message_count + " messages, saved " +
+      new Date(st.snapshot_saved_at_ms || 0).toLocaleString() + "). Auto-Recovery is OFF, so it was not auto-loaded. Use Restore Saved Snapshot to load it.";
+    notice.classList.remove("hidden");
+  } else if (st.saved_snapshot_invalid_reason) {
+    notice.textContent = "⚠ Saved snapshot on disk failed verification and will not be loaded: " + st.saved_snapshot_invalid_reason;
+    notice.classList.remove("hidden");
+  } else {
+    notice.classList.add("hidden");
+  }
   if (st.startup_recovery_error) lines.push("⚠ Startup recovery: " + st.startup_recovery_error);
   if (st.last_snapshot_error) lines.push("⚠ Last snapshot: " + st.last_snapshot_error);
   $("recovery-details").textContent = lines.join("\n");
@@ -526,7 +618,11 @@ function setupRecoveryUi() {
     try {
       const res = await api("/api/admin/auto-recovery", { method: "POST", body: JSON.stringify({ enabled }) });
       renderRecoveryStatus(res.status);
-      showToast(enabled ? "🟢 Auto-Recovery ON — signed container snapshot saved" : "🟡 Auto-Recovery OFF — chat is volatile again");
+      await refreshChannels();
+      await selectChannel(state.activeChannel);
+      showToast(enabled
+        ? (res.status.restored_from_snapshot ? "🟢 Auto-Recovery ON — saved snapshot restored (not overwritten)" : "🟢 Auto-Recovery ON — signed container snapshot saved")
+        : "🟡 Auto-Recovery OFF — chat is volatile again");
     } catch (err) {
       e.target.checked = !enabled;
       showToast(err.message, true);
@@ -539,8 +635,21 @@ function setupRecoveryUi() {
       showToast("💾 Signed chat snapshot saved to the IRC container");
     } catch (err) { showToast(err.message, true); }
   });
+  $("restore-snapshot-btn").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/admin/restore-snapshot", { method: "POST", body: "{}" });
+      renderRecoveryStatus(res.status);
+      await refreshChannels();
+      await selectChannel(state.activeChannel);
+      showToast("♻ Saved snapshot restored (" + res.status.restored_message_count + " messages)");
+    } catch (err) { showToast(err.message, true); }
+  });
   $("clear-snapshot-btn").addEventListener("click", async () => {
-    if (!window.confirm("Clear the saved chat-snapshot.json from the IRC container?")) return;
+    const autoOn = $("auto-recovery-toggle").checked;
+    const warn = autoOn
+      ? "Clear the saved chat-snapshot.json? Auto-Recovery is ON, so the next chat change (or this clear finishing) will write a NEW snapshot of the current live chat. Turn Auto-Recovery OFF first if you want the disk to stay empty."
+      : "Clear the saved chat-snapshot.json from the IRC container? This cannot be undone.";
+    if (!window.confirm(warn)) return;
     try {
       const res = await api("/api/admin/clear-snapshot", { method: "POST", body: "{}" });
       renderRecoveryStatus(res.status);
@@ -557,8 +666,40 @@ function setupRecoveryUi() {
   });
 }
 
+function setConnectionPill(text, ok) {
+  const pill = $("connection-pill");
+  pill.textContent = text;
+  pill.classList.toggle("offline", !ok);
+}
+
+async function catchUpAfterReconnect() {
+  try {
+    const identity = await api("/api/identity");
+    state.identity = identity;
+    if (identity.host_authenticated === false && state.hostSession) {
+      // Server restarted: host sessions are gone.
+      state.hostSession = null;
+      updateHostUi();
+    }
+    await refreshChannels();
+    if (!state.channels.some((c) => c.name === state.activeChannel)) state.activeChannel = "#general";
+    await selectChannel(state.activeChannel);
+    refreshModerationLists();
+  } catch (err) {
+    showToast("Reconnect catch-up failed: " + err.message, true);
+  }
+}
+
 function connectSse() {
   const es = new EventSource("/api/events");
+  es.onopen = () => setConnectionPill("🟢 Live SSE", true);
+  es.addEventListener("connected", () => {
+    setConnectionPill("🟢 Live SSE", true);
+    catchUpAfterReconnect();
+  });
+  es.onerror = () => {
+    setConnectionPill(es.readyState === EventSource.CLOSED ? "🔴 Disconnected" : "🟠 Reconnecting…", false);
+  };
   es.addEventListener("message", (e) => {
     const { message } = JSON.parse(e.data);
     if (message.channel === state.activeChannel) {
@@ -582,6 +723,15 @@ function connectSse() {
   });
   es.addEventListener("moderation", () => {
     refreshChannels();
+    if (!state.channels.some((c) => c.name === state.activeChannel)) state.activeChannel = "#general";
+    selectChannel(state.activeChannel);
+    refreshModerationLists();
+  });
+  es.addEventListener("recovery", (e) => {
+    let data = {};
+    try { data = JSON.parse(e.data); } catch {}
+    if (state.hostSession && data.status) renderRecoveryStatus(data.status);
+    refreshChannels();
     selectChannel(state.activeChannel);
   });
 }
@@ -594,6 +744,10 @@ async function init() {
   state.emojiCategories = emojiData.categories || [];
   $("dnis-address").textContent = identity.certificate.address;
   $("cert-fp").textContent = "SHA3-256: " + identity.certificate.cert_fingerprint_sha3_256;
+  if (state.chatSession) {
+    $("nick-input").value = state.nick;
+    $("session-nick").textContent = "Session-bound nickname: " + state.nick;
+  }
   renderEmojiPicker();
   await refreshChannels();
   await selectChannel("#general");

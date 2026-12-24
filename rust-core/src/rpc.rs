@@ -60,22 +60,56 @@ pub fn handle_rpc_request(engine: &mut IrcEngine, req: RpcRequest) -> RpcRespons
                 "sole_admin_policy": "Only the root-certificate host of this elysium-irc:// address has administrative authority. Subordinate admins are permanently forbidden."
             }),
         ),
+        "issue_host_challenge" => {
+            let (nonce, expires_at_ms, ttl_ms) = engine.issue_host_challenge();
+            RpcResponse::ok(
+                id,
+                json!({
+                    "challenge": nonce,
+                    "nonce": nonce,
+                    "expires_at_ms": expires_at_ms,
+                    "ttl_ms": ttl_ms,
+                    "algorithm": "Ed25519",
+                    "signing_payload_prefix": "ELYSIUM-IRC-HOST-CHALLENGE|v1|",
+                    "single_use": true
+                }),
+            )
+        }
         "sign_host_challenge" => {
+            // Locked-down local signing helper: only signs a challenge this core
+            // issued that is still pending and unexpired. Arbitrary payloads are refused.
             let challenge = req.params.get("challenge").and_then(|v| v.as_str()).unwrap_or("");
             if challenge.is_empty() {
                 return RpcResponse::err(id, EngineError::new("INVALID_PARAMS", "challenge required"));
             }
-            let signature_hex = engine.sign_challenge_as_host(challenge);
-            RpcResponse::ok(id, json!({ "signature_hex": signature_hex }))
+            match engine.sign_issued_host_challenge(challenge) {
+                Ok(signature_hex) => RpcResponse::ok(id, json!({ "signature_hex": signature_hex })),
+                Err(e) => RpcResponse::err(id, e),
+            }
         }
         "verify_host_challenge" => {
             let challenge = req.params.get("challenge").and_then(|v| v.as_str()).unwrap_or("");
             let sig = req.params.get("signature_hex").and_then(|v| v.as_str()).unwrap_or("");
-            match engine.verify_host_challenge(challenge, sig) {
+            match engine.verify_issued_host_challenge(challenge, sig) {
                 Ok(()) => RpcResponse::ok(id, json!({ "verified": true })),
                 Err(e) => RpcResponse::err(id, e),
             }
         }
+        "get_dnis_service" => {
+            let mut d = engine.dnis_service_descriptor();
+            if let Some(port) = req.params.get("port").and_then(|v| v.as_u64()) {
+                d["port"] = json!(port);
+            }
+            RpcResponse::ok(id, d)
+        }
+        "list_moderation_lists" => {
+            let (banned, muted) = engine.moderation_lists();
+            RpcResponse::ok(id, json!({ "banned_nicks": banned, "muted_nicks": muted }))
+        }
+        "restore_snapshot" => match engine.restore_saved_snapshot() {
+            Ok(st) => RpcResponse::ok(id, json!(st)),
+            Err(e) => RpcResponse::err(id, e),
+        },
         "list_channels" => RpcResponse::ok(
             id,
             json!({

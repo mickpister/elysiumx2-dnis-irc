@@ -14,6 +14,42 @@
  * runs the prepackaged IRC service inside it on 127.0.0.1:<port> (default 17780).
  */
 
+import crypto from "node:crypto";
+
+const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+function base58Encode(bytes) {
+  let n = BigInt("0x" + Buffer.from(bytes).toString("hex"));
+  let out = "";
+  while (n > 0n) {
+    out = BASE58_ALPHABET[Number(n % 58n)] + out;
+    n /= 58n;
+  }
+  return out;
+}
+
+/**
+ * Canonical elysium-irc://<label>.<id> address for a PKCS#8 Ed25519 private key PEM,
+ * identical to the Rust core derivation:
+ * base58(SHA3-256("elysium-irc-address-v1:" || pubkey || ":" || label))[0..14].
+ * Returns null when the PEM is not a parseable Ed25519 PKCS#8 key.
+ */
+export function deriveIrcHostAddressFromPrivateKeyPem(privateKeyPem, label) {
+  try {
+    const key = crypto.createPrivateKey(String(privateKeyPem));
+    if (key.asymmetricKeyType !== "ed25519") return null;
+    const pub = crypto.createPublicKey(key).export({ type: "spki", format: "der" }).subarray(-32);
+    const cleanLabel = sanitizeIrcLabel(label);
+    const digest = crypto
+      .createHash("sha3-256")
+      .update(Buffer.concat([Buffer.from("elysium-irc-address-v1:"), pub, Buffer.from(":"), Buffer.from(cleanLabel)]))
+      .digest();
+    return "elysium-irc://" + cleanLabel + "." + base58Encode(digest).slice(0, 14);
+  } catch {
+    return null;
+  }
+}
+
 export const IRC_WIZARD_PLATFORMS = ["termux", "ish", "macos", "windows-ps", "windows-wsl"];
 export const DNIS_IRC_REPO_URL = "https://github.com/mickpister/elysiumx2-dnis-irc.git";
 export const IRC_CONTAINER_ROOT_DIRNAME = ".elysiumx2-dnis-irc-container";
@@ -78,13 +114,38 @@ function normalize(params) {
   const label = sanitizeIrcLabel(params.label);
   const rawPort = params.port ?? DEFAULT_IRC_PORT;
   const port = Number.isInteger(rawPort) && rawPort > 0 && rawPort < 65536 ? rawPort : DEFAULT_IRC_PORT;
+  const rootPrivateKeyPem = normalizePem(params.rootPrivateKeyPem, "Root private key", false);
+  const rootCertPem = normalizePem(params.rootCertPem, "Root certificate", false);
+  let hostAddress = normalizeHostAddress(params.hostAddress, label);
+  const derived = rootPrivateKeyPem ? deriveIrcHostAddressFromPrivateKeyPem(rootPrivateKeyPem, label) : null;
+  if (derived) {
+    // The wizard's hostAddress must equal the core's canonical root-key address.
+    if (!hostAddress.includes("<") && hostAddress !== derived) {
+      throw new Error("hostAddress " + hostAddress + " does not match the canonical root-key address " + derived);
+    }
+    hostAddress = derived;
+  }
+  if (derived && rootCertPem) {
+    try {
+      const certPub = rootCertPem.includes("BEGIN CERTIFICATE")
+        ? new crypto.X509Certificate(rootCertPem).publicKey
+        : crypto.createPublicKey(rootCertPem);
+      const keyPub = crypto.createPublicKey(crypto.createPrivateKey(rootPrivateKeyPem));
+      const a = certPub.export({ type: "spki", format: "der" });
+      const b = keyPub.export({ type: "spki", format: "der" });
+      if (!a.equals(b)) throw new Error("Root certificate public key does not match the root private key");
+    } catch (e) {
+      if (/does not match/.test(e.message)) throw e;
+      // Unparseable placeholder certs are left to the core's fail-closed check.
+    }
+  }
   return {
     platform,
     label,
     port,
-    hostAddress: normalizeHostAddress(params.hostAddress, label),
-    rootCertPem: normalizePem(params.rootCertPem, "Root certificate", false),
-    rootPrivateKeyPem: normalizePem(params.rootPrivateKeyPem, "Root private key", false),
+    hostAddress,
+    rootCertPem,
+    rootPrivateKeyPem,
     autoRecovery: params.autoRecovery === true,
     repoUrl: DNIS_IRC_REPO_URL
   };
@@ -245,6 +306,7 @@ function unixScript(n) {
     'export PORT="@@PORTDEFAULT@@"',
     'export DNIS_IRC_LABEL="' + n.label + '"',
     'export DNIS_IRC_STATE_DIR="$CONTAINER_ROOT/data"',
+    'export DNIS_IRC_KEYS_DIR="$CONTAINER_ROOT/keys"',
     'export DNIS_IRC_AUTO_RECOVERY="' + (n.autoRecovery ? "1" : "0") + '"',
     'export DNIS_IRC_CORE_BIN="$CONTAINER_ROOT/repo/rust-core/target/release/dnis-irc-core"',
     'cd "$CONTAINER_ROOT/repo"',
@@ -284,7 +346,7 @@ function unixScript(n) {
     'echo "Root keys (isolated)   : $KEYS_DIR"',
     'echo "Container data         : $DATA_DIR (root identity; chat-snapshot.json when Auto-Recovery/Manual Save is used)"',
     'echo "Prepackaged IRC site   : http://127.0.0.1:$PORT"',
-    'echo "Host Unlock Token      : see $LOG_DIR/irc.log"',
+    'echo "Host Auth              : root-certificate challenge-response in the web UI (no plaintext unlock token is logged)"',
     'echo "Stop later with        : sh $CONTAINER_ROOT/stop-irc.sh"',
     'echo "Start later with       : sh $CONTAINER_ROOT/start-irc.sh"',
     ""
@@ -380,6 +442,7 @@ function psScript(n) {
     'if (-not $env:PORT) { $env:PORT = "' + n.port + '" }',
     '$env:DNIS_IRC_LABEL = "' + n.label + '"',
     '$env:DNIS_IRC_STATE_DIR = Join-Path $ContainerRoot "data"',
+    '$env:DNIS_IRC_KEYS_DIR = Join-Path $ContainerRoot "keys"',
     '$env:DNIS_IRC_AUTO_RECOVERY = "' + (n.autoRecovery ? "1" : "0") + '"',
     '$env:DNIS_IRC_CORE_BIN = Join-Path $ContainerRoot "repo\\rust-core\\target\\release\\dnis-irc-core.exe"',
     'Set-Location (Join-Path $ContainerRoot "repo")',
@@ -405,7 +468,7 @@ function psScript(n) {
     'Write-Host "Root keys (isolated)   : $KeysDir"',
     'Write-Host "Container data         : $DataDir (root identity; chat-snapshot.json when Auto-Recovery/Manual Save is used)"',
     'Write-Host "Prepackaged IRC site   : http://127.0.0.1:$Port"',
-    'Write-Host "Host Unlock Token      : see $LogDir\\irc.log"',
+    'Write-Host "Host Auth              : root-certificate challenge-response in the web UI (no plaintext unlock token is logged)"',
     'Write-Host "Stop later with        : Stop-Process -Id (Get-Content $pidFile)"',
     'Write-Host "Start later with       : powershell -ExecutionPolicy Bypass -File $ContainerRoot\\start-irc.ps1"',
     ""
@@ -424,7 +487,7 @@ export function ircContainerLayout(label, platform = "termux") {
   return [
     { item: "container-root", path: root + sep, permissions: win ? "icacls: current user only" : "chmod 700", purpose: "Isolated IRC container root, earmarked exclusively for IRC chats." },
     { item: "container-repo", path: j("repo") + sep, permissions: "user", purpose: "Imported https://github.com/mickpister/elysiumx2-dnis-irc (Rust core + prepackaged IRC site)." },
-    { item: "root-certificate", path: j("keys", "host_root_cert.pem"), permissions: win ? "icacls: current user only" : "chmod 644", purpose: "Host root certificate of the sole IRC admin." },
+    { item: "root-certificate", path: j("keys", "host_root_cert.pem"), permissions: win ? "icacls: current user only" : "chmod 600", purpose: "Host root certificate of the sole IRC admin." },
     { item: "root-private-key", path: j("keys", "host_root_private_key.pem"), permissions: win ? "icacls: current user only" : "chmod 600", purpose: "Host root private key (never leaves the container sandbox)." },
     { item: "container-data", path: j("data") + sep, permissions: lock, purpose: "Core root identity (host_root_identity.json), signed chat-recovery.json, and optional Auto-Recovery chat-snapshot.json." },
     { item: "launcher", path: j(win ? "start-irc.ps1" : "start-irc.sh"), permissions: win ? "user" : "chmod 700", purpose: "Starts the prepackaged IRC service inside the container on 127.0.0.1:<port>." }

@@ -75,6 +75,14 @@ pub struct RecoveryStatus {
     pub startup_recovery_error: Option<String>,
     pub channel_count: usize,
     pub message_count: usize,
+    /// True when Auto-Recovery is OFF and a valid root-signed snapshot exists on
+    /// disk that has not been loaded into volatile RAM (host may restore it).
+    pub saved_snapshot_available: bool,
+    #[serde(rename = "savedSnapshotAvailable")]
+    pub saved_snapshot_available_camel: bool,
+    pub saved_snapshot_valid: bool,
+    pub saved_snapshot_message_count: usize,
+    pub saved_snapshot_invalid_reason: Option<String>,
     pub sole_admin_policy: String,
 }
 

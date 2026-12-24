@@ -227,7 +227,17 @@ pub struct IrcEngine {
     restored_message_count: usize,
     last_snapshot_error: Option<String>,
     startup_recovery_error: Option<String>,
+    /// Server-issued, single-use host auth challenges: nonce -> expires_at_ms.
+    pending_host_challenges: BTreeMap<String, u64>,
+    /// Nonces already consumed (replay protection), nonce -> expires_at_ms.
+    used_host_challenges: BTreeMap<String, u64>,
+    keys_dir: Option<String>,
+    container_label: Option<String>,
+    container_port: Option<u64>,
 }
+
+pub const HOST_CHALLENGE_TTL_MS: u64 = 60_000;
+const MAX_PENDING_HOST_CHALLENGES: usize = 256;
 
 impl IrcEngine {
     pub fn new(identity: HostIdentity, state_dir: Option<&Path>) -> Self {
@@ -290,6 +300,11 @@ impl IrcEngine {
             restored_message_count: 0,
             last_snapshot_error: None,
             startup_recovery_error: None,
+            pending_host_challenges: BTreeMap::new(),
+            used_host_challenges: BTreeMap::new(),
+            keys_dir: None,
+            container_label: None,
+            container_port: None,
         };
         engine.init_recovery();
         engine
@@ -318,6 +333,112 @@ impl IrcEngine {
         let payload = canonical_moderation_payload(&req);
         req.signature_hex = self.identity.sign_bytes(&payload);
         req
+    }
+
+    #[doc(hidden)]
+    pub fn expire_host_challenge_for_test(&mut self, nonce: &str) {
+        if let Some(exp) = self.pending_host_challenges.get_mut(nonce) {
+            *exp = 1;
+        }
+    }
+
+    pub fn set_container_info(&mut self, keys_dir: Option<String>, label: Option<String>, port: Option<u64>) {
+        self.keys_dir = keys_dir;
+        self.container_label = label;
+        self.container_port = port;
+    }
+
+    fn prune_host_challenges(&mut self, now: u64) {
+        self.pending_host_challenges.retain(|_, exp| *exp > now);
+        self.used_host_challenges.retain(|_, exp| *exp > now);
+    }
+
+    /// Issue a fresh, single-use, 60-second host authentication challenge.
+    pub fn issue_host_challenge(&mut self) -> (String, u64, u64) {
+        let now = now_ms();
+        self.prune_host_challenges(now);
+        if self.pending_host_challenges.len() >= MAX_PENDING_HOST_CHALLENGES {
+            // Drop the oldest pending challenge to bound memory.
+            if let Some(k) = self
+                .pending_host_challenges
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+            {
+                self.pending_host_challenges.remove(&k);
+            }
+        }
+        let mut bytes = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+        let nonce = hex::encode(bytes);
+        let expires = now + HOST_CHALLENGE_TTL_MS;
+        self.pending_host_challenges.insert(nonce.clone(), expires);
+        (nonce, expires, HOST_CHALLENGE_TTL_MS)
+    }
+
+    fn take_pending_challenge(&mut self, challenge: &str) -> Result<u64, EngineError> {
+        let now = now_ms();
+        let challenge = challenge.trim();
+        if self.used_host_challenges.get(challenge).map(|e| *e > now).unwrap_or(false) {
+            return Err(EngineError::new(
+                "CHALLENGE_REPLAYED",
+                "Host challenge was already used (replay blocked); request a new challenge",
+            ));
+        }
+        match self.pending_host_challenges.get(challenge).copied() {
+            Some(exp) if exp > now => Ok(exp),
+            Some(_) => {
+                self.pending_host_challenges.remove(challenge);
+                Err(EngineError::new("CHALLENGE_EXPIRED", "Host challenge expired; request a new challenge"))
+            }
+            None => Err(EngineError::new(
+                "CHALLENGE_UNKNOWN",
+                "Host challenge was not issued by this server, already used, or expired",
+            )),
+        }
+    }
+
+    /// Local-only signing helper: signs ONLY a challenge this core issued and that
+    /// is still pending. It can never sign arbitrary attacker-supplied payloads.
+    pub fn sign_issued_host_challenge(&mut self, challenge: &str) -> Result<String, EngineError> {
+        self.take_pending_challenge(challenge)?;
+        Ok(self.sign_challenge_as_host(challenge.trim()))
+    }
+
+    /// Verify a root-cert host authentication response: the challenge must be a
+    /// server-issued, unexpired, unused nonce and the Ed25519 signature must
+    /// verify against the sole root public key. The nonce is consumed on every
+    /// attempt, so replay is impossible.
+    pub fn verify_issued_host_challenge(&mut self, challenge: &str, signature_hex: &str) -> Result<(), EngineError> {
+        let exp = self.take_pending_challenge(challenge)?;
+        let key = challenge.trim().to_string();
+        self.pending_host_challenges.remove(&key);
+        self.used_host_challenges.insert(key.clone(), exp);
+        self.verify_host_challenge(&key, signature_hex)
+    }
+
+    /// Unified DNIS sub-protocol service descriptor for the DNIS protocol router.
+    pub fn dnis_service_descriptor(&self) -> serde_json::Value {
+        serde_json::json!({
+            "service": "irc",
+            "protocol": "elysium-irc",
+            "hostAddress": self.identity.certificate.address,
+            "rootPublicKeyHex": self.identity.certificate.public_key_hex,
+            "rootCertFingerprintSha3_256": self.identity.certificate.cert_fingerprint_sha3_256,
+            "port": self.container_port,
+            "status": "online",
+            "containerLabel": self.container_label.clone().unwrap_or_else(|| self.identity.certificate.label.clone()),
+            "keysDir": self.keys_dir,
+            "soleAdminEnforced": true,
+            "soleAdminInvariant": "SOLE_ROOT_CERT_HOST_ONLY:NO_SUBORDINATE_ADMINS",
+        })
+    }
+
+    pub fn moderation_lists(&self) -> (Vec<String>, Vec<String>) {
+        (
+            self.banned_nicks.iter().cloned().collect(),
+            self.muted_nicks.iter().cloned().collect(),
+        )
     }
 
     pub fn sign_challenge_as_host(&self, challenge: &str) -> String {
@@ -536,6 +657,13 @@ impl IrcEngine {
     ) -> Result<ChatMessage, EngineError> {
         let channel_name = sanitize_channel_name(raw_channel)?;
         let nick = sanitize_nick(raw_nick)?;
+        let nick_key = nick.to_lowercase();
+        if self.banned_nicks.contains(&nick_key) {
+            return Err(EngineError::new("USER_BANNED", "You are banned from this IRC host"));
+        }
+        if self.muted_nicks.contains(&nick_key) {
+            return Err(EngineError::new("USER_MUTED", "You are muted by the host root admin"));
+        }
         let emoji_trimmed = emoji.trim();
         if emoji_trimmed.is_empty() || emoji_trimmed.len() > 32 {
             return Err(EngineError::new("INVALID_EMOJI", "Invalid emoji reaction"));
@@ -715,6 +843,12 @@ impl IrcEngine {
                     .channels
                     .get_mut(&ch_name)
                     .ok_or_else(|| EngineError::new("CHANNEL_NOT_FOUND", "Channel not found"))?;
+                if ch.topic_locked {
+                    return Err(EngineError::new(
+                        "TOPIC_LOCKED",
+                        format!("Topic in {} is locked; unlock the topic before changing it", ch_name),
+                    ));
+                }
                 ch.topic = topic.clone();
                 format!("Host Root Admin updated topic in {} to '{}'", ch_name, topic)
             }
@@ -895,10 +1029,6 @@ impl IrcEngine {
         crate::snapshot::write_signed_snapshot(&crate::snapshot::snapshot_path(dir), &snap)
     }
 
-    /// Retained for API compatibility; startup recovery is handled by init_recovery.
-    pub fn load_state(&mut self) -> Result<(), String> {
-        Ok(())
-    }
 
     pub fn auto_recovery_enabled(&self) -> bool {
         self.auto_recovery
@@ -919,7 +1049,20 @@ impl IrcEngine {
             }
             _ => (false, None, None),
         };
+        let verified = self.verified_disk_snapshot();
+        let (saved_valid, saved_msgs, saved_at2, saved_invalid) = match &verified {
+            Ok(Some(sn)) => (true, sn.message_count, Some(sn.saved_at_ms), None),
+            Ok(None) => (false, 0, None, None),
+            Err(e) => (false, 0, None, Some(e.clone())),
+        };
+        let saved_available = saved_valid && !self.restored_from_snapshot && !self.auto_recovery;
+        let _ = saved_at2;
         crate::snapshot::RecoveryStatus {
+            saved_snapshot_available: saved_available,
+            saved_snapshot_available_camel: saved_available,
+            saved_snapshot_valid: saved_valid,
+            saved_snapshot_message_count: saved_msgs,
+            saved_snapshot_invalid_reason: saved_invalid,
             auto_recovery: self.auto_recovery,
             mode: if self.auto_recovery {
                 "auto-recovery".to_string()
@@ -957,9 +1100,88 @@ impl IrcEngine {
         self.auto_recovery = enabled;
         if enabled {
             self.startup_recovery_error = None;
-            self.write_snapshot("auto")?;
+            let live_empty = self.message_count() == 0;
+            let disk = self.verified_disk_snapshot();
+            match disk {
+                // Live chat is empty and a valid signed snapshot exists: restore it
+                // instead of overwriting the saved history with an empty state.
+                Ok(Some(snap)) if live_empty && !self.restored_from_snapshot => {
+                    self.apply_snapshot_state(snap);
+                }
+                Ok(Some(_)) => {
+                    self.write_snapshot("auto")?;
+                }
+                Ok(None) => {
+                    self.write_snapshot("auto")?;
+                }
+                // Never overwrite a snapshot that exists but failed verification silently
+                // unless live chat actually has content.
+                Err(e) => {
+                    if live_empty {
+                        self.auto_recovery = false;
+                        let _ = crate::snapshot::write_signed_settings(
+                            &crate::snapshot::settings_path(&dir),
+                            &self.identity,
+                            false,
+                        );
+                        return Err(EngineError::new(
+                            "SNAPSHOT_INVALID",
+                            format!("Auto-Recovery not enabled: saved snapshot failed verification and live chat is empty ({})", e),
+                        ));
+                    }
+                    self.write_snapshot("auto")?;
+                }
+            }
         }
         Ok(self.recovery_status())
+    }
+
+    /// Ok(Some) = valid signed snapshot on disk; Ok(None) = none; Err = exists but invalid.
+    fn verified_disk_snapshot(&self) -> Result<Option<crate::snapshot::SignedChatSnapshot>, String> {
+        let Some(dir) = self.data_dir.as_ref() else {
+            return Ok(None);
+        };
+        let p = crate::snapshot::snapshot_path(dir);
+        if !p.exists() {
+            return Ok(None);
+        }
+        crate::snapshot::read_and_verify_snapshot(
+            &p,
+            &self.host_admin_pubkey,
+            &self.identity.certificate.address,
+        )
+        .map(Some)
+    }
+
+    fn apply_snapshot_state(&mut self, snap: crate::snapshot::SignedChatSnapshot) {
+        let st = snap.state;
+        if !st.channels.is_empty() {
+            self.channels = st.channels;
+        }
+        self.banned_nicks = st.banned_nicks;
+        self.muted_nicks = st.muted_nicks;
+        self.message_seq = st.message_seq;
+        self.restored_from_snapshot = true;
+        self.restored_message_count = self.message_count();
+    }
+
+    /// Host-only manual restore of a valid root-signed chat-snapshot.json into RAM.
+    pub fn restore_saved_snapshot(&mut self) -> Result<crate::snapshot::RecoveryStatus, EngineError> {
+        self.require_data_dir()?;
+        match self.verified_disk_snapshot() {
+            Ok(Some(snap)) => {
+                self.apply_snapshot_state(snap);
+                if self.auto_recovery {
+                    self.write_snapshot("auto")?;
+                }
+                Ok(self.recovery_status())
+            }
+            Ok(None) => Err(EngineError::new("NO_SAVED_SNAPSHOT", "No saved chat-snapshot.json exists in the container")),
+            Err(e) => Err(EngineError::new(
+                "SNAPSHOT_INVALID",
+                format!("Saved chat snapshot rejected (fail-closed, not loaded): {}", e),
+            )),
+        }
     }
 
     /// Manual Save Snapshot: writes a root-key-signed snapshot on demand even when

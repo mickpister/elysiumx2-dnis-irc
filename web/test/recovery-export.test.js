@@ -5,11 +5,12 @@ import path from "node:path";
 import test from "node:test";
 import { createIrcServer } from "../src/server.js";
 
-async function hostLogin(baseUrl, secret) {
+async function hostLogin(baseUrl) {
+  const ch = await (await fetch(baseUrl + "/api/host/challenge")).json();
   const r = await fetch(baseUrl + "/api/host/auth", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ secret })
+    body: JSON.stringify({ challenge: ch.challenge, use_local_root_key: true })
   });
   assert.equal(r.status, 200);
   return (await r.json()).host_session;
@@ -17,21 +18,23 @@ async function hostLogin(baseUrl, secret) {
 
 test("host-only Chat History & Recovery: export json/txt/md, Auto-Recovery toggle, snapshot reload, non-admin rejection", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dnis-irc-recovery-"));
+  let aliceHeaders = null;
   let instance = createIrcServer({ host: "127.0.0.1", port: 0, label: "recover", stateDir: tmpDir });
   let baseUrl = await instance.start();
   const snapshotPath = path.join(tmpDir, "chat-snapshot.json");
   try {
-    await fetch(baseUrl + "/api/join", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ nick: "alice" }) });
+    const jr = await fetch(baseUrl + "/api/join", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ nick: "alice" }) });
+    aliceHeaders = { "Content-Type": "application/json", "X-Chat-Session": (await jr.json()).session_token };
     const sent = await fetch(baseUrl + "/api/messages", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: aliceHeaders,
       body: JSON.stringify({ channel: "#general", sender: "alice", body: "hello https://example.org/irc :fire:" })
     });
     assert.equal(sent.status, 201);
     const msgId = (await sent.json()).message.id;
     await fetch(baseUrl + "/api/reactions", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: aliceHeaders,
       body: JSON.stringify({ channel: "#general", message_id: msgId, nick: "alice", emoji: "🔥" })
     });
 
@@ -57,7 +60,7 @@ test("host-only Chat History & Recovery: export json/txt/md, Auto-Recovery toggl
     }
     assert.equal(fs.existsSync(snapshotPath), false);
 
-    let session = await hostLogin(baseUrl, instance.hostAuthSecret);
+    let session = await hostLogin(baseUrl);
     const hostHeaders = { "Content-Type": "application/json", "X-Host-Session": session };
 
     const st0 = await (await fetch(baseUrl + "/api/admin/recovery", { headers: hostHeaders })).json();
@@ -100,7 +103,7 @@ test("host-only Chat History & Recovery: export json/txt/md, Auto-Recovery toggl
     assert.equal((await on.json()).status.auto_recovery, true);
     await fetch(baseUrl + "/api/messages", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: aliceHeaders,
       body: JSON.stringify({ channel: "#general", sender: "alice", body: "second message survives restart" })
     });
     const snap = JSON.parse(fs.readFileSync(snapshotPath, "utf8"));
@@ -115,7 +118,7 @@ test("host-only Chat History & Recovery: export json/txt/md, Auto-Recovery toggl
     assert.equal(hist.channel.messages.length, 2);
     assert.ok(hist.channel.messages.some((m) => m.body.includes("survives restart")));
 
-    session = await hostLogin(baseUrl, instance.hostAuthSecret);
+    session = await hostLogin(baseUrl);
     const hostHeaders2 = { "Content-Type": "application/json", "X-Host-Session": session };
     const stAfter = await (await fetch(baseUrl + "/api/admin/recovery", { headers: hostHeaders2 })).json();
     assert.equal(stAfter.status.auto_recovery, true);

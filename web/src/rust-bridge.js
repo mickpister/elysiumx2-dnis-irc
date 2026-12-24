@@ -38,8 +38,10 @@ export class RustCoreError extends Error {
 export class RustCoreBridge {
   constructor(options = {}) {
     this.binPath = resolveRustBinary(options.binPath);
-    this.label = options.label || "elysium-hub";
+    // Only pass --label when explicitly configured so the container.json label can apply.
+    this.label = options.label || null;
     this.stateDir = options.stateDir || null;
+    this.keysDir = options.keysDir || process.env.DNIS_IRC_KEYS_DIR || null;
     this.proc = null;
     this.rl = null;
     this.nextId = 1;
@@ -48,9 +50,13 @@ export class RustCoreBridge {
 
   start() {
     if (this.proc) return;
-    const args = ["--serve-rpc", "--label", this.label];
+    const args = ["--serve-rpc"];
+    if (this.label) args.push("--label", this.label);
     if (this.stateDir) {
       args.push("--state-dir", this.stateDir);
+    }
+    if (this.keysDir) {
+      args.push("--keys-dir", this.keysDir);
     }
     this.proc = spawn(this.binPath, args, {
       stdio: ["pipe", "pipe", "pipe"]
@@ -78,7 +84,18 @@ export class RustCoreBridge {
       }
     });
 
+    // Forward Rust core diagnostics (identity conflicts, recovery warnings, panics) to Node stderr.
+    // A core that refuses to start (e.g. ROOT_KEY_CONFLICT) exits before reading stdin;
+    // swallow the resulting EPIPE so pending RPCs reject via the exit handler instead of crashing Node.
+    this.proc.stdin.on("error", () => {});
+    this.proc.stderr.on("data", (chunk) => {
+      const text = chunk.toString("utf8").trimEnd();
+      if (text) console.error("[dnis-irc-core] " + text);
+    });
     this.proc.on("exit", (code, signal) => {
+      if (code !== 0 && code !== null) {
+        console.error("[dnis-irc-core] exited with code " + code);
+      }
       const err = new RustCoreError(
         "RUST_CORE_EXITED",
         "Rust core exited unexpectedly (code=" + code + ", signal=" + signal + ")"
