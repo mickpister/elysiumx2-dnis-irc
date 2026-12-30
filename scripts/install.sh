@@ -128,17 +128,37 @@ BASE_DIR="$HOME/.elysiumx2-dnis"
 UNIFIED_ROOT="$BASE_DIR/$LABEL"
 [ -n "$DATA_DIR" ] || DATA_DIR="$UNIFIED_ROOT/busybox-root"
 LEGACY_IRC_ROOT="$HOME/.elysiumx2-dnis-irc-container/$LABEL/busybox-root"
-# PLAN-v2 §1b: cryptographically verify signed tombstone before removing leftovers (fail-closed on forged tombstone)
+# PLAN-v2 §1b: cryptographically verify signed tombstone against pinned role/identity issuer before removing leftovers (fail-closed)
 if [ -f "$UNIFIED_ROOT/container-tombstone.json" ]; then
   if node --input-type=module -e '
     import fs from "node:fs"; import crypto from "node:crypto";
-    const dir = process.argv[1];
-    const t = JSON.parse(fs.readFileSync(dir + "/container-tombstone.json", "utf8"));
+    const dataDir = process.argv[1];
+    const t = JSON.parse(fs.readFileSync(dataDir + "/container-tombstone.json", "utf8"));
     if (!t || t.schema !== "elysiumx2-dnis-container-tombstone/1" || !t.signature || !t.issuerClassicalPublicKeyPem || !t.issuerPqcPublicKeyHex) process.exit(1);
     const lp16 = (x) => { const b = typeof x === "string" ? Buffer.from(x, "utf8") : Buffer.from(x); const l = Buffer.alloc(2); l.writeUInt16BE(b.length, 0); return Buffer.concat([l, b]); };
     const dh = (tag, ...parts) => crypto.createHash("sha3-256").update(Buffer.concat([lp16(tag), ...parts.map(lp16)])).digest();
     const pem = String(t.issuerClassicalPublicKeyPem).replace(/\r\n/g, "\n");
     const pqc = String(t.issuerPqcPublicKeyHex).toLowerCase();
+    // Pin against container-role.json if present (prevents attacker-signed forged tombstone)
+    if (fs.existsSync(dataDir + "/container-role.json")) {
+      const r = JSON.parse(fs.readFileSync(dataDir + "/container-role.json", "utf8"));
+      if (!r || !r.issuerClassicalPublicKeyPem || !r.issuerPqcPublicKeyHex) process.exit(1);
+      const rPem = String(r.issuerClassicalPublicKeyPem).replace(/\r\n/g, "\n");
+      const rPqc = String(r.issuerPqcPublicKeyHex).toLowerCase();
+      if (rPem !== pem || rPqc !== pqc) process.exit(1);
+      if (r.nodeAddress !== t.nodeAddress || r.recordDigestHex !== t.deletedRoleDigestHex || r.sequence !== t.deletedSequence) process.exit(1);
+      if (String(r.genesisAnchor || "").toLowerCase() !== String(t.genesisAnchor || "").toLowerCase()) process.exit(1);
+    }
+    // Also pin against site-identity.json if present
+    for (const idFile of [dataDir + "/site-identity.json", dataDir + "/keys/site-identity.json"]) {
+      if (fs.existsSync(idFile)) {
+        const id = JSON.parse(fs.readFileSync(idFile, "utf8"));
+        const idPem = id?.signingKeys?.classicalPublicKeyPem ? String(id.signingKeys.classicalPublicKeyPem).replace(/\r\n/g, "\n") : null;
+        const idPqc = id?.signingKeys?.pqcPublicKeyHex ? String(id.signingKeys.pqcPublicKeyHex).toLowerCase() : null;
+        if (idPem && idPem !== pem) process.exit(1);
+        if (idPqc && idPqc !== pqc) process.exit(1);
+      }
+    }
     const msg = dh("ElysiumX2/DNIS/ContainerTombstone/v1", t.schema, t.nodeAddress, t.role, t.mode, t.visibility, t.deletedRoleDigestHex, String(t.deletedSequence), t.genesisAnchor, String(t.deletedAt), t.challengeId, t.nonceHex, pem, pqc);
     const h1 = dh("ElysiumX2/HybridSig/v1", t.signature.suiteId, pqc, msg);
     const edOk = crypto.verify(null, h1, crypto.createPublicKey(pem), Buffer.from(t.signature.classicalSigBase64, "base64"));
@@ -148,114 +168,49 @@ if [ -f "$UNIFIED_ROOT/container-tombstone.json" ]; then
     if (!edOk || !mlOk || expDig !== t.tombstoneDigestHex) process.exit(1);
   ' "$UNIFIED_ROOT" 2>/dev/null; then
     echo "[irc-install] Verified signed deletion tombstone in $UNIFIED_ROOT; removing leftover files..."
-    rm -rf "$UNIFIED_ROOT/busybox-root" "$UNIFIED_ROOT/keys" "$UNIFIED_ROOT/irc" "$UNIFIED_ROOT/container-role.json" "$UNIFIED_ROOT/container-role-chain.json" "$UNIFIED_ROOT/container-tombstone.json"
+    rm -rf "$UNIFIED_ROOT/busybox-root" "$UNIFIED_ROOT/keys" "$UNIFIED_ROOT/irc" "$UNIFIED_ROOT/container-role.json" "$UNIFIED_ROOT/container-role-chain.json" "$UNIFIED_ROOT/site-identity.json" "$UNIFIED_ROOT/container-tombstone.json"
   else
-    echo "[irc-install] ERROR: container-tombstone.json failed hybrid cryptographic verification — refusing to wipe container." >&2
+    echo "[irc-install] ERROR: container-tombstone.json failed pinned hybrid cryptographic verification — refusing to wipe container." >&2
     exit 1
   fi
 fi
-# CONTRACT-v2 §1.4: auto-detect already assigned container
+# CONTRACT-v2 §1.4: auto-detect and cryptographically verify already assigned container
 if [ -f "$UNIFIED_ROOT/container-role.json" ] && [ "$REFORMAT" -ne 1 ]; then
-  ASSIGNED_INFO="$(node -e 'const fs=require("fs");try{const r=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));if(r&&r.role&&r.mode&&r.nodeAddress){console.log(r.role+"/"+r.mode+" at "+r.nodeAddress);}}catch{}' "$UNIFIED_ROOT/container-role.json" 2>/dev/null || true)"
-  if [ -n "$ASSIGNED_INFO" ]; then
+  if ASSIGNED_INFO="$(node --input-type=module -e '
+    import fs from "node:fs"; import crypto from "node:crypto";
+    const dataDir = process.argv[1];
+    const r = JSON.parse(fs.readFileSync(dataDir + "/container-role.json", "utf8"));
+    if (!r || r.schema !== "elysiumx2-dnis-container-role/1" || !r.signature || !r.issuerClassicalPublicKeyPem || !r.issuerPqcPublicKeyHex) process.exit(1);
+    const lp16 = (x) => { const b = typeof x === "string" ? Buffer.from(x, "utf8") : Buffer.from(x); const l = Buffer.alloc(2); l.writeUInt16BE(b.length, 0); return Buffer.concat([l, b]); };
+    const dh = (tag, ...parts) => crypto.createHash("sha3-256").update(Buffer.concat([lp16(tag), ...parts.map(lp16)])).digest();
+    const pem = String(r.issuerClassicalPublicKeyPem).replace(/\r\n/g, "\n");
+    const pqc = String(r.issuerPqcPublicKeyHex).toLowerCase();
+    for (const idFile of [dataDir + "/site-identity.json", dataDir + "/keys/site-identity.json"]) {
+      if (fs.existsSync(idFile)) {
+        const id = JSON.parse(fs.readFileSync(idFile, "utf8"));
+        const idPem = id?.signingKeys?.classicalPublicKeyPem ? String(id.signingKeys.classicalPublicKeyPem).replace(/\r\n/g, "\n") : null;
+        const idPqc = id?.signingKeys?.pqcPublicKeyHex ? String(id.signingKeys.pqcPublicKeyHex).toLowerCase() : null;
+        if (idPem && idPem !== pem) process.exit(1);
+        if (idPqc && idPqc !== pqc) process.exit(1);
+        if (id?.distributedId && id.distributedId !== r.nodeAddress) process.exit(1);
+      }
+    }
+    const msg = dh("ElysiumX2/DNIS/ContainerRole/v1", r.schema, r.role, r.mode, r.visibility, String(r.sequence), r.previousDigest, r.genesisAnchor, r.nodeAddress, r.ceremonyDigest, String(r.issuedAt), pem, pqc);
+    const h1 = dh("ElysiumX2/HybridSig/v1", r.signature.suiteId, pqc, msg);
+    const edOk = crypto.verify(null, h1, crypto.createPublicKey(pem), Buffer.from(r.signature.classicalSigBase64, "base64"));
+    const h2 = dh("ElysiumX2/HybridSig/ML-DSA-65/v2", h1, Buffer.from(r.signature.classicalSigBase64, "base64"));
+    const mlOk = crypto.verify(null, h2, crypto.createPublicKey({ key: Buffer.from(pqc, "hex"), format: "der", type: "spki" }), Buffer.from(r.signature.pqcSignatureHex, "hex"));
+    const expDig = dh("ElysiumX2/DNIS/ContainerRoleDigest/v1", msg.toString("hex"), r.signature.classicalSigBase64, r.signature.pqcSignatureHex, r.ircCrossSignature ? r.ircCrossSignature.ed25519SignatureBase64 : "", r.ircCrossSignature?.mlDsaSignatureHex ?? "").toString("hex");
+    if (!edOk || !mlOk || expDig !== r.recordDigestHex) process.exit(1);
+    console.log(r.role + "/" + r.mode + " at " + r.nodeAddress);
+  ' "$UNIFIED_ROOT" 2>/dev/null)" && [ -n "$ASSIGNED_INFO" ]; then
     echo "[irc-install] This container is cryptographically already assigned: $ASSIGNED_INFO"
     exit 0
-  fi
-fi
-# CONTRACT-v2 §7.1: copy-based legacy migration (NEVER deletes legacy dir)
-if [ -d "$LEGACY_IRC_ROOT" ]; then
-  mkdir -p "$DATA_DIR"
-  if [ -z "$(ls -A "$DATA_DIR" 2>/dev/null || true)" ]; then
-    echo "[irc-install] Migrating legacy IRC busybox-root (copy-only; legacy preserved): $LEGACY_IRC_ROOT -> $DATA_DIR"
-    cp -R "$LEGACY_IRC_ROOT/." "$DATA_DIR/"
-  elif [ "$MIGRATE_PREFER" = "legacy" ]; then
-    cp -R "$DATA_DIR" "$DATA_DIR.backup-$(date +%s)"
-    cp -R "$LEGACY_IRC_ROOT/." "$DATA_DIR/"
-  elif [ "$MIGRATE_PREFER" = "abort" ]; then
-    echo "[irc-install] Migration aborted by root host."
+  else
+    echo "[irc-install] ERROR: Existing container-role.json failed hybrid cryptographic verification (fail-closed for this container only)." >&2
     exit 1
   fi
 fi
-INSTALL_REPO_DIR="$BASE_DIR/repo"
-
-log() { printf '[irc-install] %s\n' "$*"; }
-
-detect_platform() {
-  if [ -n "${TERMUX_VERSION:-}" ] || [ -d "/data/data/com.termux/files/usr" ]; then
-    echo "termux"
-  elif [ "$(uname -s)" = "Darwin" ]; then
-    echo "macos"
-  elif [ -f /etc/alpine-release ]; then
-    echo "alpine"
-  elif command -v apt-get >/dev/null 2>&1; then
-    echo "debian"
-  elif command -v dnf >/dev/null 2>&1; then
-    echo "fedora"
-  elif command -v pacman >/dev/null 2>&1; then
-    echo "arch"
-  else
-    echo "linux"
-  fi
-}
-
-PLATFORM="$(detect_platform)"
-log "Detected platform: $PLATFORM (label=$LABEL, port=$PORT, busybox-root=$DATA_DIR)"
-
-install_deps() {
-  if [ "$NO_DEPS" -eq 1 ]; then
-    log "Skipping dependency installation (--no-deps)."
-    return 0
-  fi
-  case "$PLATFORM" in
-    termux)
-      pkg update -y || true
-      pkg install -y nodejs git busybox curl rust || true
-      ;;
-    alpine)
-      apk update || true
-      apk add --no-cache nodejs npm git busybox curl bash rust cargo build-base || true
-      ;;
-    debian)
-      if ! command -v node >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; then
-        sudo_cmd=""
-        if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then sudo_cmd="sudo"; fi
-        $sudo_cmd apt-get update -y || true
-        $sudo_cmd apt-get install -y git curl busybox build-essential ca-certificates nodejs npm || true
-        if ! command -v cargo >/dev/null 2>&1; then
-          $sudo_cmd apt-get install -y cargo rustc || true
-        fi
-      fi
-      ;;
-    fedora)
-      if ! command -v node >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then
-        sudo_cmd=""
-        if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then sudo_cmd="sudo"; fi
-        $sudo_cmd dnf install -y git curl busybox nodejs npm rust cargo gcc || true
-      fi
-      ;;
-    arch)
-      if ! command -v node >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then
-        sudo_cmd=""
-        if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then sudo_cmd="sudo"; fi
-        $sudo_cmd pacman -Sy --noconfirm git curl busybox nodejs npm rust base-devel || true
-      fi
-      ;;
-    macos)
-      if command -v brew >/dev/null 2>&1; then
-        command -v node >/dev/null 2>&1 || brew install node || true
-        command -v cargo >/dev/null 2>&1 || brew install rust || true
-        command -v git >/dev/null 2>&1 || brew install git || true
-      fi
-      ;;
-  esac
-
-  command -v node >/dev/null 2>&1 || { log "ERROR: Node.js (>=24) is required."; exit 1; }
-  log "Node.js version: $(node -v)"
-}
-
-install_deps
-
-# 1. Create isolated BusyBox IRC container root (separate from ~/.elysiumx2-dnis/)
 umask 077
 mkdir -p "$BASE_DIR" "$DATA_DIR/bin" "$DATA_DIR/data" "$DATA_DIR/keys" "$DATA_DIR/logs" "$DATA_DIR/tmp"
 chmod 700 "$DATA_DIR" "$DATA_DIR/data" "$DATA_DIR/keys" "$DATA_DIR/logs"

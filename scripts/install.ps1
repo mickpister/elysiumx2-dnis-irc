@@ -48,12 +48,88 @@ $UnifiedRoot = Join-Path $BaseDir $CleanLabel
 if (-not $DataDir) { $DataDir = Join-Path $UnifiedRoot "busybox-root" }
 $TombFile = Join-Path $UnifiedRoot "container-tombstone.json"
 if (Test-Path $TombFile) {
-  Write-Host "[irc-install] Detected deleted previous container tombstone; removing leftovers..."
-  foreach ($it in @("busybox-root","keys","irc","container-role.json","container-role-chain.json","container-tombstone.json")) { $p = Join-Path $UnifiedRoot $it; if (Test-Path $p) { Remove-Item -Recurse -Force $p } }
+  $tombJs = @'
+import fs from "node:fs"; import crypto from "node:crypto";
+    const dataDir = process.argv[1];
+    const t = JSON.parse(fs.readFileSync(dataDir + "/container-tombstone.json", "utf8"));
+    if (!t || t.schema !== "elysiumx2-dnis-container-tombstone/1" || !t.signature || !t.issuerClassicalPublicKeyPem || !t.issuerPqcPublicKeyHex) process.exit(1);
+    const lp16 = (x) => { const b = typeof x === "string" ? Buffer.from(x, "utf8") : Buffer.from(x); const l = Buffer.alloc(2); l.writeUInt16BE(b.length, 0); return Buffer.concat([l, b]); };
+    const dh = (tag, ...parts) => crypto.createHash("sha3-256").update(Buffer.concat([lp16(tag), ...parts.map(lp16)])).digest();
+    const pem = String(t.issuerClassicalPublicKeyPem).replace(/\r\n/g, "\n");
+    const pqc = String(t.issuerPqcPublicKeyHex).toLowerCase();
+    // Pin against container-role.json if present (prevents attacker-signed forged tombstone)
+    if (fs.existsSync(dataDir + "/container-role.json")) {
+      const r = JSON.parse(fs.readFileSync(dataDir + "/container-role.json", "utf8"));
+      if (!r || !r.issuerClassicalPublicKeyPem || !r.issuerPqcPublicKeyHex) process.exit(1);
+      const rPem = String(r.issuerClassicalPublicKeyPem).replace(/\r\n/g, "\n");
+      const rPqc = String(r.issuerPqcPublicKeyHex).toLowerCase();
+      if (rPem !== pem || rPqc !== pqc) process.exit(1);
+      if (r.nodeAddress !== t.nodeAddress || r.recordDigestHex !== t.deletedRoleDigestHex || r.sequence !== t.deletedSequence) process.exit(1);
+      if (String(r.genesisAnchor || "").toLowerCase() !== String(t.genesisAnchor || "").toLowerCase()) process.exit(1);
+    }
+    // Also pin against site-identity.json if present
+    for (const idFile of [dataDir + "/site-identity.json", dataDir + "/keys/site-identity.json"]) {
+      if (fs.existsSync(idFile)) {
+        const id = JSON.parse(fs.readFileSync(idFile, "utf8"));
+        const idPem = id?.signingKeys?.classicalPublicKeyPem ? String(id.signingKeys.classicalPublicKeyPem).replace(/\r\n/g, "\n") : null;
+        const idPqc = id?.signingKeys?.pqcPublicKeyHex ? String(id.signingKeys.pqcPublicKeyHex).toLowerCase() : null;
+        if (idPem && idPem !== pem) process.exit(1);
+        if (idPqc && idPqc !== pqc) process.exit(1);
+      }
+    }
+    const msg = dh("ElysiumX2/DNIS/ContainerTombstone/v1", t.schema, t.nodeAddress, t.role, t.mode, t.visibility, t.deletedRoleDigestHex, String(t.deletedSequence), t.genesisAnchor, String(t.deletedAt), t.challengeId, t.nonceHex, pem, pqc);
+    const h1 = dh("ElysiumX2/HybridSig/v1", t.signature.suiteId, pqc, msg);
+    const edOk = crypto.verify(null, h1, crypto.createPublicKey(pem), Buffer.from(t.signature.classicalSigBase64, "base64"));
+    const h2 = dh("ElysiumX2/HybridSig/ML-DSA-65/v2", h1, Buffer.from(t.signature.classicalSigBase64, "base64"));
+    const mlOk = crypto.verify(null, h2, crypto.createPublicKey({ key: Buffer.from(pqc, "hex"), format: "der", type: "spki" }), Buffer.from(t.signature.pqcSignatureHex, "hex"));
+    const expDig = dh("ElysiumX2/DNIS/ContainerTombstoneDigest/v1", msg.toString("hex"), t.signature.classicalSigBase64, t.signature.pqcSignatureHex).toString("hex");
+    if (!edOk || !mlOk || expDig !== t.tombstoneDigestHex) process.exit(1);
+'@
+  & node --input-type=module -e $tombJs $UnifiedRoot 2>$null
+  if ($LASTEXITCODE -eq 0) {
+    Write-Host "[irc-install] Verified signed deletion tombstone in $UnifiedRoot; removing leftovers..."
+    foreach ($it in @("busybox-root","keys","irc","container-role.json","container-role-chain.json","site-identity.json","container-tombstone.json")) { $p = Join-Path $UnifiedRoot $it; if (Test-Path $p) { Remove-Item -Recurse -Force $p } }
+  } else {
+    throw "[irc-install] Forged or unpinned container-tombstone.json in $UnifiedRoot — refusing to wipe container (fail-closed for this container only)."
+  }
 }
 $RoleFile = Join-Path $UnifiedRoot "container-role.json"
 if ((Test-Path $RoleFile) -and (-not $Reformat)) {
-  try { $r = Get-Content $RoleFile -Raw | ConvertFrom-Json; if ($r.role -and $r.mode -and $r.nodeAddress) { Write-Host "[irc-install] This container is cryptographically already assigned: $($r.role)/$($r.mode) at $($r.nodeAddress)"; exit 0 } } catch {}
+  $roleJs = @'
+import fs from "node:fs"; import crypto from "node:crypto";
+    const dataDir = process.argv[1];
+    const r = JSON.parse(fs.readFileSync(dataDir + "/container-role.json", "utf8"));
+    if (!r || r.schema !== "elysiumx2-dnis-container-role/1" || !r.signature || !r.issuerClassicalPublicKeyPem || !r.issuerPqcPublicKeyHex) process.exit(1);
+    const lp16 = (x) => { const b = typeof x === "string" ? Buffer.from(x, "utf8") : Buffer.from(x); const l = Buffer.alloc(2); l.writeUInt16BE(b.length, 0); return Buffer.concat([l, b]); };
+    const dh = (tag, ...parts) => crypto.createHash("sha3-256").update(Buffer.concat([lp16(tag), ...parts.map(lp16)])).digest();
+    const pem = String(r.issuerClassicalPublicKeyPem).replace(/\r\n/g, "\n");
+    const pqc = String(r.issuerPqcPublicKeyHex).toLowerCase();
+    for (const idFile of [dataDir + "/site-identity.json", dataDir + "/keys/site-identity.json"]) {
+      if (fs.existsSync(idFile)) {
+        const id = JSON.parse(fs.readFileSync(idFile, "utf8"));
+        const idPem = id?.signingKeys?.classicalPublicKeyPem ? String(id.signingKeys.classicalPublicKeyPem).replace(/\r\n/g, "\n") : null;
+        const idPqc = id?.signingKeys?.pqcPublicKeyHex ? String(id.signingKeys.pqcPublicKeyHex).toLowerCase() : null;
+        if (idPem && idPem !== pem) process.exit(1);
+        if (idPqc && idPqc !== pqc) process.exit(1);
+        if (id?.distributedId && id.distributedId !== r.nodeAddress) process.exit(1);
+      }
+    }
+    const msg = dh("ElysiumX2/DNIS/ContainerRole/v1", r.schema, r.role, r.mode, r.visibility, String(r.sequence), r.previousDigest, r.genesisAnchor, r.nodeAddress, r.ceremonyDigest, String(r.issuedAt), pem, pqc);
+    const h1 = dh("ElysiumX2/HybridSig/v1", r.signature.suiteId, pqc, msg);
+    const edOk = crypto.verify(null, h1, crypto.createPublicKey(pem), Buffer.from(r.signature.classicalSigBase64, "base64"));
+    const h2 = dh("ElysiumX2/HybridSig/ML-DSA-65/v2", h1, Buffer.from(r.signature.classicalSigBase64, "base64"));
+    const mlOk = crypto.verify(null, h2, crypto.createPublicKey({ key: Buffer.from(pqc, "hex"), format: "der", type: "spki" }), Buffer.from(r.signature.pqcSignatureHex, "hex"));
+    const expDig = dh("ElysiumX2/DNIS/ContainerRoleDigest/v1", msg.toString("hex"), r.signature.classicalSigBase64, r.signature.pqcSignatureHex, r.ircCrossSignature ? r.ircCrossSignature.ed25519SignatureBase64 : "", r.ircCrossSignature?.mlDsaSignatureHex ?? "").toString("hex");
+    if (!edOk || !mlOk || expDig !== r.recordDigestHex) process.exit(1);
+    console.log(r.role + "/" + r.mode + " at " + r.nodeAddress);
+'@
+  $assigned = & node --input-type=module -e $roleJs $UnifiedRoot 2>$null
+  if ($LASTEXITCODE -eq 0 -and $assigned) {
+    Write-Host "[irc-install] This container is cryptographically already assigned: $assigned"
+    exit 0
+  } else {
+    throw "[irc-install] Existing container-role.json in $UnifiedRoot failed hybrid cryptographic verification (fail-closed for this container only)."
+  }
 }
 $RepoDir = Join-Path $BaseDir "repo"
 $LogDir  = Join-Path $DataDir "logs"
