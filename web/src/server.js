@@ -344,9 +344,78 @@ export function createIrcServer(options = {}) {
     }
   }
 
+  const privateViewChallenges = new Map();
+  const privateViewSessions = new Map();
+
+  function prunePrivateViewState() {
+    const now = Date.now();
+    for (const [id, ch] of privateViewChallenges.entries()) {
+      if (ch.expiresAt <= now) privateViewChallenges.delete(id);
+    }
+    for (const [tok, sess] of privateViewSessions.entries()) {
+      if (sess.expiresAt <= now) privateViewSessions.delete(tok);
+    }
+  }
+
+  function extractPrivateSessionToken(req) {
+    const direct = req.headers["x-elysium-private-session"];
+    if (typeof direct === "string" && direct.trim()) return direct.trim();
+    const cookie = req.headers["cookie"];
+    if (typeof cookie === "string") {
+      const m = /(?:^|;\s*)elysium_private_session=([0-9a-fA-F]{64})/.exec(cookie);
+      if (m && m[1]) return m[1];
+    }
+    return null;
+  }
+
+  function isAuthenticatedPrivateOwner(req) {
+    if (isAuthenticatedHost(req)) return true;
+    prunePrivateViewState();
+    const tok = extractPrivateSessionToken(req);
+    if (!tok) return false;
+    const sess = privateViewSessions.get(tok);
+    if (!sess) return false;
+    if (Date.now() > sess.expiresAt) {
+      privateViewSessions.delete(tok);
+      return false;
+    }
+    return true;
+  }
+
   function isAuthenticatedHost(req) {
     const token = req.headers["x-host-session"];
     return typeof token === "string" && hostSessions.has(token);
+  }
+
+  function isForbiddenGopherSelector(sel) {
+    if (typeof sel !== "string") return true;
+    if (/[\r\n\t\0]/.test(sel)) return true;
+    if (/(?:^|\/)\.\.(?:\/|$)/.test(sel) || sel.includes("..")) return true;
+    return false;
+  }
+
+  function formatGopherMenuLine(itemType, title, selector, canonicalHost) {
+    const cleanTitle = String(title || "").replace(/[\r\n\t\0]/g, " ").slice(0, 120);
+    const cleanSel = String(selector || "/").replace(/[\r\n\t\0]/g, "");
+    return `${itemType}${cleanTitle}\t${cleanSel}\t${canonicalHost}.elysium\t70\r\n`;
+  }
+
+  function computePrivateViewTranscript(canonicalHost, challengeId, nonceHex) {
+    const lp16 = (x) => {
+      const b = typeof x === "string" ? Buffer.from(x, "utf8") : Buffer.from(x);
+      const l = Buffer.alloc(2);
+      l.writeUInt16BE(b.length, 0);
+      return Buffer.concat([l, b]);
+    };
+    return crypto
+      .createHash("sha3-256")
+      .update(Buffer.concat([
+        lp16("ElysiumX2/DNIS/IrcPrivateViewAuth/v1"),
+        lp16(canonicalHost),
+        lp16(challengeId),
+        lp16(nonceHex)
+      ]))
+      .digest();
   }
 
   const server = http.createServer(async (req, res) => {
@@ -369,6 +438,9 @@ export function createIrcServer(options = {}) {
           roleVerified: ircRoleVerified,
           roleRecordDigestHex: ircRoleRecordDigestHex,
           mlDsaEnabled: true,
+          gopherEnabled: true,
+          gopherRelayEnabled: true,
+          privateViewEnabled: ircVisibility === "private",
           ircNetworkId,
           hostAddress,
           registeredWithRouter: Boolean(routerStatus.registered)
@@ -382,7 +454,16 @@ export function createIrcServer(options = {}) {
         return;
       }
 
-      if (ircVisibility === "private" && pathname !== "/health" && pathname !== "/api/host/challenge" && pathname !== "/api/host/authenticate" && !isAuthenticatedHost(req)) {
+      const canonicalHost = (routerHostAddress || "").replace(/^elysium-irc:\/\//i, "") || (label + ".dnis-irc");
+      const isAuthBootstrapPath =
+        pathname === "/health" ||
+        pathname === "/api/host/challenge" ||
+        pathname === "/api/host/auth" ||
+        pathname === "/api/host/authenticate" ||
+        pathname === "/api/private-view/challenge" ||
+        pathname === "/api/private-view/session";
+
+      if (ircVisibility === "private" && !isAuthBootstrapPath && !isAuthenticatedPrivateOwner(req)) {
         const wantsJson = String(req.headers.accept || "").includes("application/json") || pathname.startsWith("/api/");
         res.writeHead(403, {
           ...SECURITY_HEADERS,
@@ -390,9 +471,228 @@ export function createIrcServer(options = {}) {
           "Cache-Control": "no-store"
         });
         res.end(wantsJson
-          ? JSON.stringify({ ok: false, error: "Private container", scope: "target-only", canonicalAddress: (routerHostAddress || "").replace(/^elysium-irc:\/\//i, "") })
+          ? JSON.stringify({ ok: false, error: "Private container", scope: "target-only", canonicalAddress: canonicalHost })
           : "<!doctype html><html><body><h1>Private container</h1><p>This IRC forum is owner-only. Blocked for this node only.</p></body></html>");
         return;
+      }
+
+      // ---- Owner's Own/Private View Auth & UI (PLAN-v2) ----
+      if (method === "POST" && pathname === "/api/private-view/challenge") {
+        prunePrivateViewState();
+        const challengeId = crypto.randomUUID();
+        const nonceHex = crypto.randomBytes(32).toString("hex");
+        const now = Date.now();
+        const ch = { challengeId, nonceHex, nodeAddress: canonicalHost, issuedAt: now, expiresAt: now + 60_000 };
+        while (privateViewChallenges.size >= 128) {
+          const oldest = privateViewChallenges.keys().next().value;
+          if (oldest === undefined) break;
+          privateViewChallenges.delete(oldest);
+        }
+        privateViewChallenges.set(challengeId, ch);
+        return sendJson(res, 200, { ok: true, ...ch });
+      }
+
+      if (method === "POST" && pathname === "/api/private-view/session") {
+        let body;
+        try {
+          body = await readJsonBody(req);
+        } catch {
+          return sendJson(res, 400, { ok: false, error: "Invalid JSON body" });
+        }
+        prunePrivateViewState();
+        const challengeId = String(body.challengeId || "");
+        const ch = privateViewChallenges.get(challengeId);
+        // Single-use: consume immediately
+        if (ch) privateViewChallenges.delete(challengeId);
+        if (!ch || Date.now() > ch.expiresAt) {
+          return sendJson(res, 403, { ok: false, error: "Invalid or expired private-view challenge", scope: "target-only" });
+        }
+        const sig = body.signature || {};
+        if (!sig.classicalSigBase64 || !sig.pqcSignatureHex) {
+          return sendJson(res, 400, { ok: false, error: "Missing Ed25519 + ML-DSA-65 owner signature" });
+        }
+        const transcript = computePrivateViewTranscript(canonicalHost, ch.challengeId, ch.nonceHex);
+        let edOk = false;
+        let mlOk = false;
+        try {
+          edOk = crypto.verify(
+            null,
+            transcript,
+            crypto.createPublicKey(ircHybridKeys.ed25519PublicKeyPem),
+            Buffer.from(String(sig.classicalSigBase64), "base64")
+          );
+          mlOk = crypto.verify(
+            null,
+            transcript,
+            crypto.createPublicKey({ key: Buffer.from(ircHybridKeys.mlDsaPublicKeyHex, "hex"), format: "der", type: "spki" }),
+            Buffer.from(String(sig.pqcSignatureHex), "hex")
+          );
+        } catch {
+          edOk = false;
+          mlOk = false;
+        }
+        if (!edOk || !mlOk) {
+          return sendJson(res, 403, { ok: false, error: "Owner hybrid signature (Ed25519 + ML-DSA-65) invalid", scope: "target-only" });
+        }
+        const sessionToken = crypto.randomBytes(32).toString("hex");
+        const now = Date.now();
+        while (privateViewSessions.size >= 64) {
+          const oldest = privateViewSessions.keys().next().value;
+          if (oldest === undefined) break;
+          privateViewSessions.delete(oldest);
+        }
+        privateViewSessions.set(sessionToken, { sessionToken, nodeAddress: canonicalHost, issuedAt: now, expiresAt: now + 15 * 60_000 });
+        res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          "Set-Cookie": `elysium_private_session=${sessionToken}; HttpOnly; SameSite=Strict; Path=/`
+        });
+        res.end(JSON.stringify({ ok: true, sessionToken, nodeAddress: canonicalHost, viewerUrl: "/private" }));
+        return;
+      }
+
+      if ((method === "GET" || method === "HEAD") && (pathname === "/private" || pathname === "/dnis-private" || pathname.startsWith("/dnis-private/"))) {
+        if (!isAuthenticatedPrivateOwner(req)) {
+          const wantsJson = String(req.headers.accept || "").includes("application/json");
+          res.writeHead(403, {
+            ...SECURITY_HEADERS,
+            "Content-Type": wantsJson ? "application/json; charset=utf-8" : "text/html; charset=utf-8",
+            "Cache-Control": "no-store"
+          });
+          res.end(wantsJson
+            ? JSON.stringify({ ok: false, error: "Private container", scope: "target-only", canonicalAddress: canonicalHost })
+            : "<!doctype html><html><body><h1>Private container</h1><p>Owner cryptographic session required.</p></body></html>");
+          return;
+        }
+        let channels = [];
+        try {
+          const chData = await bridge.call("list_channels");
+          channels = Array.isArray(chData.channels) ? chData.channels : [];
+        } catch {}
+        const safeHost = canonicalHost.replace(/[<>&"']/g, "");
+        const chHtml = channels.map((c) => `<li>#${String(c.name || c).replace(/[<>&"']/g, "")}</li>`).join("") || "<li>#lobby</li>";
+        const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"/><title>Owner Private View — ${safeHost}</title></head><body style="font-family:system-ui,sans-serif;background:#0b1020;color:#e5e7eb;padding:24px;"><h1>ElysiumX² IRC Owner Private View</h1><p>Node: <code>${safeHost}</code> · Visibility: <strong>${ircVisibility}</strong> · Gopher Relay: <strong>enabled</strong></p><h2>Active Channels</h2><ul>${chHtml}</ul></body></html>`;
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+        res.end(method === "HEAD" ? undefined : html);
+        return;
+      }
+
+      // ---- Gopher Server & Relay (PLAN-v2: every node is a Gopher server + relay) ----
+      if ((method === "GET" || method === "HEAD") && (pathname === "/gopher" || pathname.startsWith("/gopher/"))) {
+        const rawSelector = pathname === "/gopher" ? "/" : pathname.slice("/gopher".length) || "/";
+        let decodedSelector = rawSelector;
+        try { decodedSelector = decodeURIComponent(rawSelector); } catch {}
+        if (isForbiddenGopherSelector(rawSelector) || isForbiddenGopherSelector(decodedSelector)) {
+          return sendJson(res, 403, { ok: false, error: "Forbidden gopher selector", scope: "target-only" });
+        }
+        if (decodedSelector === "/about") {
+          const bodyText = `ElysiumX2 DNIS IRC Gopher Node\nAddress: elysium-irc://${canonicalHost}.elysium\nRole: irc-forum\nVisibility: ${ircVisibility}\n`;
+          res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+          res.end(method === "HEAD" ? undefined : bodyText);
+          return;
+        }
+        if (decodedSelector === "/search") {
+          const q = (parsedUrl.searchParams.get("q") || decodeURIComponent(parsedUrl.search.replace(/^\?/, "")) || "").trim();
+          let channels = [];
+          try {
+            const chData = await bridge.call("list_channels");
+            channels = Array.isArray(chData.channels) ? chData.channels : [];
+          } catch {}
+          let menu = "";
+          for (const ch of channels) {
+            const name = String(ch.name || ch);
+            if (!q || name.toLowerCase().includes(q.toLowerCase())) {
+              menu += formatGopherMenuLine("0", `Channel #${name}`, `/channel/${name}`, canonicalHost);
+            }
+          }
+          menu += ".\r\n";
+          res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+          res.end(method === "HEAD" ? undefined : menu);
+          return;
+        }
+        if (decodedSelector.startsWith("/channel/")) {
+          const chName = decodedSelector.slice("/channel/".length).replace(/[^a-zA-Z0-9_-]/g, "");
+          let lines = `ElysiumX2 IRC Channel #${chName} on ${canonicalHost}.elysium\n`;
+          try {
+            const found = await bridge.call("search_messages", { query: "", channel: chName });
+            const msgs = Array.isArray(found.messages) ? found.messages.slice(-50) : [];
+            for (const m of msgs) {
+              lines += `[${m.nick || "anon"}] ${String(m.text || "").replace(/[\r\n]/g, " ")}\n`;
+            }
+          } catch {}
+          res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+          res.end(method === "HEAD" ? undefined : lines);
+          return;
+        }
+        // Default root RFC 1436 Gopher menu (zero IP leakage)
+        let channels = [];
+        try {
+          const chData = await bridge.call("list_channels");
+          channels = Array.isArray(chData.channels) ? chData.channels : [];
+        } catch {}
+        let menu = formatGopherMenuLine("i", `ElysiumX2 DNIS IRC Gopher (${canonicalHost}.elysium)`, "fake", canonicalHost);
+        menu += formatGopherMenuLine("0", "About this IRC Gopher node", "/about", canonicalHost);
+        menu += formatGopherMenuLine("7", "Search IRC channels & Gopher relay", "/search", canonicalHost);
+        for (const ch of channels) {
+          const name = String(ch.name || ch);
+          menu += formatGopherMenuLine("0", `Channel #${name}`, `/channel/${name}`, canonicalHost);
+        }
+        menu += ".\r\n";
+        res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+        res.end(method === "HEAD" ? undefined : menu);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/gopher-search") {
+        const q = (parsedUrl.searchParams.get("q") || "").trim();
+        const allowLocal = ircVisibility !== "private" || isAuthenticatedPrivateOwner(req);
+        const results = [];
+        if (allowLocal) {
+          let channels = [];
+          try {
+            const chData = await bridge.call("list_channels");
+            channels = Array.isArray(chData.channels) ? chData.channels : [];
+          } catch {}
+          for (const ch of channels) {
+            const name = String(ch.name || ch);
+            if (!q || name.toLowerCase().includes(q.toLowerCase())) {
+              results.push({
+                itemType: "0",
+                displayTitle: `Channel #${name}`,
+                selector: `/channel/${name}`,
+                nodeAddress: canonicalHost,
+                gopherUrl: `gopher://${canonicalHost}.elysium/0/channel/${name}`,
+                source: "local",
+                verified: true
+              });
+            }
+          }
+        }
+        const peerResults = [];
+        if (routerUrl) {
+          try {
+            const ac = new AbortController();
+            const t = setTimeout(() => ac.abort(), 2500);
+            const r = await fetch(`${routerUrl.replace(/\/+$/, "")}/api/gopher-search?q=${encodeURIComponent(q)}`, { signal: ac.signal });
+            clearTimeout(t);
+            if (r.ok) {
+              const data = await r.json();
+              if (Array.isArray(data.results)) {
+                for (const item of data.results) {
+                  if (item && item.nodeAddress !== canonicalHost) results.push(item);
+                }
+              }
+              peerResults.push({ nodeAddress: routerUrl, ok: true, count: Array.isArray(data.results) ? data.results.length : 0 });
+            } else {
+              peerResults.push({ nodeAddress: routerUrl, ok: false, error: `HTTP ${r.status}` });
+            }
+          } catch (err) {
+            peerResults.push({ nodeAddress: routerUrl, ok: false, error: err instanceof Error ? err.message : String(err) });
+          }
+        }
+        const gopherMenu = results.map((r) => formatGopherMenuLine(r.itemType || "0", r.displayTitle, r.selector, r.nodeAddress || canonicalHost)).join("") + ".\r\n";
+        return sendJson(res, 200, { ok: true, query: q, totalResults: results.length, results, peerResults, gopherMenu });
       }
 
       if (method === "GET" && pathname === "/api/events") {
