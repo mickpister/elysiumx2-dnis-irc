@@ -32,10 +32,10 @@ $CleanLabel = ($Label.ToLower() -replace '[^a-z0-9-]', '-').Trim('-')
 if (-not $CleanLabel) { $CleanLabel = "elysium-hub" }
 
 if ($UseWsl -and (Get-Command wsl -ErrorAction SilentlyContinue)) {
-  Write-Host "[irc-install] Delegating to WSL2 bash scripts/install.sh..."
+  Write-Host "[irc-install] Delegating to WSL2 sh scripts/install.sh..."
   $wslArgs = "--label $CleanLabel --port $Port --router-url $RouterUrl"
   if ($NoAutostart) { $wslArgs += " --no-autostart" }
-  wsl bash -lc "curl -fsSL https://raw.githubusercontent.com/mickpister/elysiumx2-dnis-irc/main/scripts/install.sh | bash -s -- $wslArgs"
+  wsl bash -lc "curl -fsSL https://raw.githubusercontent.com/mickpister/elysiumx2-dnis-irc/main/scripts/install.sh | sh -s -- $wslArgs"
   exit $LASTEXITCODE
 }
 

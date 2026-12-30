@@ -1,5 +1,9 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+set -eu
+# pipefail became POSIX in 2024; keep it enabled wherever the shell supports it.
+if (set -o pipefail) 2>/dev/null; then
+  set -o pipefail
+fi
 LABEL="${1:-elysium-hub}"
 DATA_DIR="${2:-$HOME/.elysiumx2-dnis-irc-container/$LABEL/busybox-root}"
 if [ -f "$DATA_DIR/daemon.pid" ]; then

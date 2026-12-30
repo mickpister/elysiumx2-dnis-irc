@@ -52,7 +52,7 @@ for (const platform of ["termux", "ish", "macos", "windows-ps", "windows-wsl"]) 
       assert.ok(s.includes("start-irc.ps1"));
     } else {
       assert.equal(r.scriptExtension, ".sh");
-      assert.ok(s.startsWith("#!/usr/bin/env sh"));
+      assert.ok(s.startsWith("#!/bin/sh"));
       assert.ok(s.includes('chmod 600 "$KEYS_DIR/host_root_private_key.pem"'));
       assert.ok(s.includes('export DNIS_IRC_STATE_DIR="$CONTAINER_ROOT/data"'));
       assert.ok(s.includes("start-irc.sh"));

@@ -124,7 +124,7 @@ Run the idempotent installer on **Termux (Android)**, **iSH (iOS Alpine)**, **Li
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mickpister/elysiumx2-dnis-irc/main/scripts/install.sh -o install.sh
-bash install.sh --label elysium-hub
+sh install.sh --label elysium-hub
 ```
 
 On **Windows (PowerShell or WSL2)**:

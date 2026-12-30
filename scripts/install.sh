@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # ==============================================================================
 # ElysiumX² DNIS IRC Container — Full Installer & Auto-Start Script (install.sh)
 # ==============================================================================
@@ -13,15 +13,15 @@
 #     1. Open Termux, save or paste this script:
 #          nano install.sh   (paste script, Ctrl+O, Enter, Ctrl+X)
 #     2. Run:
-#          bash install.sh --label elysium-hub
+#          sh install.sh --label elysium-hub
 #
 #   iOS (iSH Shell - Alpine):
-#     1. Open iSH, run: apk add --no-cache bash curl
+#     1. Open iSH (bash is not required; this script installs all dependencies)
 #     2. Paste script: vi install.sh
-#     3. Run: bash install.sh --label elysium-hub
+#     3. Run: sh install.sh --label elysium-hub
 #
 #   Linux & macOS:
-#     bash install.sh --label elysium-hub
+#     sh install.sh --label elysium-hub
 #
 #   VPN / PROXY NOTE:
 #     If a VPN, proxy or web forwarding is active, the daemon may not configure
@@ -39,7 +39,11 @@
 #   --no-autostart            Write service unit files without enabling systemd/launchd
 #   --no-deps                 Skip OS package manager installation
 # ==============================================================================
-set -euo pipefail
+set -eu
+# pipefail became POSIX in 2024; keep it enabled wherever the shell supports it.
+if (set -o pipefail) 2>/dev/null; then
+  set -o pipefail
+fi
 
 REPO_URL="${DNIS_IRC_REPO_URL:-https://github.com/mickpister/elysiumx2-dnis-irc.git}"
 LABEL="${DNIS_IRC_LABEL:-elysium-hub}"
@@ -52,15 +56,50 @@ SOURCE_DIR="${DNIS_IRC_SOURCE_DIR:-}"
 NO_AUTOSTART=0
 NO_DEPS=0
 
+# Print a value as a single-quoted POSIX shell word. The trailing marker preserves newlines.
+sh_quote() {
+  printf "'"
+  printf '%sx' "$1" | awk '
+    BEGIN { Q = sprintf("%c", 39) }
+    { buf = buf sep $0; sep = "\n" }
+    END {
+      line = substr(buf, 1, length(buf) - 1)
+      while ((idx = index(line, Q)) > 0) {
+        printf "%s", substr(line, 1, idx - 1)
+        printf "%s\\%s%s", Q, Q, Q
+        line = substr(line, idx + 1)
+      }
+      printf "%s", line
+    }'
+  printf "'"
+}
+
+# Termux services and boot scripts must use the Termux shell directly.
+runner_shell() {
+  if [ "$PLATFORM" = "termux" ] && [ -x /data/data/com.termux/files/usr/bin/sh ]; then
+    printf '/data/data/com.termux/files/usr/bin/sh\n'
+  else
+    printf '/bin/sh\n'
+  fi
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --label) LABEL="$2"; shift 2 ;;
-    --port) PORT="$2"; shift 2 ;;
-    --router-url) ROUTER_URL="$2"; shift 2 ;;
-    --keys-dir) KEYS_DIR="$2"; shift 2 ;;
-    --data-dir) DATA_DIR="$2"; shift 2 ;;
-    --auto-recovery) AUTO_RECOVERY="$2"; shift 2 ;;
-    --source) SOURCE_DIR="$2"; shift 2 ;;
+    --label|--port|--router-url|--keys-dir|--data-dir|--auto-recovery|--source)
+      if [ "$#" -lt 2 ]; then
+        echo "[irc-install] ERROR: $1 requires a value." >&2
+        exit 1
+      fi
+      ;;
+  esac
+  case "$1" in
+    --label) LABEL="${2:-}"; shift 2 ;;
+    --port) PORT="${2:-}"; shift 2 ;;
+    --router-url) ROUTER_URL="${2:-}"; shift 2 ;;
+    --keys-dir) KEYS_DIR="${2:-}"; shift 2 ;;
+    --data-dir) DATA_DIR="${2:-}"; shift 2 ;;
+    --auto-recovery) AUTO_RECOVERY="${2:-}"; shift 2 ;;
+    --source) SOURCE_DIR="${2:-}"; shift 2 ;;
     --no-autostart) NO_AUTOSTART=1; shift ;;
     --no-deps) NO_DEPS=1; shift ;;
     -h|--help)
@@ -120,7 +159,7 @@ install_deps() {
       ;;
     debian)
       if ! command -v node >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; then
-        local sudo_cmd=""
+        sudo_cmd=""
         if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then sudo_cmd="sudo"; fi
         $sudo_cmd apt-get update -y || true
         $sudo_cmd apt-get install -y git curl busybox build-essential ca-certificates nodejs npm || true
@@ -131,14 +170,14 @@ install_deps() {
       ;;
     fedora)
       if ! command -v node >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then
-        local sudo_cmd=""
+        sudo_cmd=""
         if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then sudo_cmd="sudo"; fi
         $sudo_cmd dnf install -y git curl busybox nodejs npm rust cargo gcc || true
       fi
       ;;
     arch)
       if ! command -v node >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then
-        local sudo_cmd=""
+        sudo_cmd=""
         if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then sudo_cmd="sudo"; fi
         $sudo_cmd pacman -Sy --noconfirm git curl busybox nodejs npm rust base-devel || true
       fi
@@ -212,14 +251,14 @@ fi
 NODE_BIN="$(command -v node)"
 RUN_SCRIPT="$DATA_DIR/run-irc-daemon.sh"
 {
-  printf '#!/usr/bin/env bash\n'
-  printf 'set -euo pipefail\n'
-  printf 'export DNIS_ROUTER_URL=%q\n' "$ROUTER_URL"
-  printf 'export DNIS_IRC_DATA_DIR=%q\n' "$DATA_DIR/data"
-  printf 'export DNIS_IRC_KEYS_DIR=%q\n' "$DATA_DIR/keys"
-  printf 'export DNIS_IRC_AUTO_RECOVERY=%q\n' "$AUTO_RECOVERY"
-  printf 'exec %q %q --host 127.0.0.1 --port %q --label %q --data-dir %q --keys-dir %q --router-url %q\n' \
-    "$NODE_BIN" "$INSTALL_REPO_DIR/web/src/cli.js" "$PORT" "$LABEL" "$DATA_DIR/data" "$DATA_DIR/keys" "$ROUTER_URL"
+  printf '#!%s\n' "$(runner_shell)"
+  printf 'set -eu\n'
+  printf 'export DNIS_ROUTER_URL=%s\n' "$(sh_quote "$ROUTER_URL")"
+  printf 'export DNIS_IRC_DATA_DIR=%s\n' "$(sh_quote "$DATA_DIR/data")"
+  printf 'export DNIS_IRC_KEYS_DIR=%s\n' "$(sh_quote "$DATA_DIR/keys")"
+  printf 'export DNIS_IRC_AUTO_RECOVERY=%s\n' "$(sh_quote "$AUTO_RECOVERY")"
+  printf 'exec %s %s --host 127.0.0.1 --port %s --label %s --data-dir %s --keys-dir %s --router-url %s\n' \
+    "$(sh_quote "$NODE_BIN")" "$(sh_quote "$INSTALL_REPO_DIR/web/src/cli.js")" "$(sh_quote "$PORT")" "$(sh_quote "$LABEL")" "$(sh_quote "$DATA_DIR/data")" "$(sh_quote "$DATA_DIR/keys")" "$(sh_quote "$ROUTER_URL")"
 } > "$RUN_SCRIPT"
 chmod 700 "$RUN_SCRIPT"
 
@@ -228,7 +267,7 @@ install_autostart() {
   case "$PLATFORM" in
     termux)
       if [ -n "${PREFIX:-}" ]; then
-        local svc_dir="$PREFIX/var/service/elysiumx2-dnis-irc-$LABEL"
+        svc_dir="$PREFIX/var/service/elysiumx2-dnis-irc-$LABEL"
         mkdir -p "$svc_dir/log"
         printf '#!/data/data/com.termux/files/usr/bin/sh\nexec %s\n' "$RUN_SCRIPT" > "$svc_dir/run"
         chmod 700 "$svc_dir/run"
@@ -239,8 +278,8 @@ install_autostart() {
       log "Installed Termux service + Termux:Boot hook."
       ;;
     macos)
-      local plist_dir="$HOME/Library/LaunchAgents"
-      local plist="$plist_dir/io.elysiumx2.dnis-irc.$LABEL.plist"
+      plist_dir="$HOME/Library/LaunchAgents"
+      plist="$plist_dir/io.elysiumx2.dnis-irc.$LABEL.plist"
       mkdir -p "$plist_dir"
       cat > "$plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -264,8 +303,8 @@ PLIST
       log "iSH/Alpine detected: wrote runner $RUN_SCRIPT"
       ;;
     *)
-      local unit_dir="$HOME/.config/systemd/user"
-      local unit_file="$unit_dir/elysiumx2-dnis-irc-$LABEL.service"
+      unit_dir="$HOME/.config/systemd/user"
+      unit_file="$unit_dir/elysiumx2-dnis-irc-$LABEL.service"
       mkdir -p "$unit_dir"
       cat > "$unit_file" <<UNIT
 [Unit]
@@ -312,7 +351,8 @@ chmod 600 "$PID_FILE"
 # 8. Wait for GET /health 200
 HEALTH_URL="http://127.0.0.1:$PORT/health"
 HEALTH_JSON=""
-for i in $(seq 1 30); do
+i=1
+while [ "$i" -le 30 ]; do
   if HEALTH_JSON="$(curl -fsS --max-time 2 "$HEALTH_URL" 2>/dev/null)"; then
     if printf '%s' "$HEALTH_JSON" | grep -q '"ok":true'; then
       break
@@ -320,6 +360,7 @@ for i in $(seq 1 30); do
   fi
   HEALTH_JSON=""
   sleep 1
+  i=$((i + 1))
 done
 
 if [ -z "$HEALTH_JSON" ]; then

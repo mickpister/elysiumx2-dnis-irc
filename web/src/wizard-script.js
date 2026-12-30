@@ -304,7 +304,7 @@ function unixBusyboxEnv(n) {
 
 function unixScript(n) {
   const lines = [
-    "#!/usr/bin/env sh",
+    "#!/bin/sh",
     "# ============================================================================",
     "# ElysiumX2 DNIS IRC - Wizard Complete Script (" + PLATFORM_INFO[n.platform].platformLabel + ")",
     "# Setup daemon for an isolated IRC container earmarked exclusively for IRC chats.",
@@ -381,7 +381,7 @@ function unixScript(n) {
     "",
     'step "6/8 Writing the container launcher (runs the prepackaged IRC service inside the sandbox)"',
     "cat > \"$CONTAINER_ROOT/start-irc.sh\" <<'" + HEREDOC_MARK + "'",
-    "#!/usr/bin/env sh",
+    "#!/bin/sh",
     "set -eu",
     'CONTAINER_ROOT="$(cd "$(dirname "$0")" && pwd)"',
     "export HOST=127.0.0.1",
@@ -406,7 +406,7 @@ function unixScript(n) {
     HEREDOC_MARK,
     'chmod 700 "$CONTAINER_ROOT/start-irc.sh"',
     "cat > \"$CONTAINER_ROOT/stop-irc.sh\" <<'" + HEREDOC_MARK + "'",
-    "#!/usr/bin/env sh",
+    "#!/bin/sh",
     'CONTAINER_ROOT="$(cd "$(dirname "$0")" && pwd)"',
     'if [ -f "$CONTAINER_ROOT/run/irc.pid" ]; then',
     '  kill "$(cat "$CONTAINER_ROOT/run/irc.pid")" 2>/dev/null || true',
@@ -627,7 +627,7 @@ function buildIrcManualInstructions(platform) {
           "1. Open Termux (from F-Droid).",
           "2. Run: nano install.sh",
           "3. Paste this script, press Ctrl+O, Enter, then Ctrl+X to save.",
-          "4. Run: bash install.sh",
+          "4. Run: sh install.sh (or: bash install.sh)",
           "5. Return to ElysiumX² (elysium://irc) and press Confirm Daemon."
         ]
       };
@@ -636,9 +636,9 @@ function buildIrcManualInstructions(platform) {
         installScriptUrl,
         manualInstructions: [
           "1. Open iSH Shell (Alpine).",
-          "2. Run: apk add --no-cache bash curl && vi install.sh",
+          "2. Run: vi install.sh (no bash installation is required)",
           "3. Paste this script and save (:wq).",
-          "4. Run: bash install.sh",
+          "4. Run: sh install.sh (or: bash install.sh)",
           "5. Return to ElysiumX² (elysium://irc) and press Confirm Daemon."
         ]
       };
@@ -648,7 +648,7 @@ function buildIrcManualInstructions(platform) {
         manualInstructions: [
           "1. Open Terminal.",
           "2. Save this script as install.sh (nano install.sh, paste, Ctrl+O, Enter, Ctrl+X).",
-          "3. Run: bash install.sh",
+          "3. Run: sh install.sh (or: bash install.sh)",
           "4. Return to ElysiumX² (elysium://irc) and press Confirm Daemon."
         ]
       };
@@ -668,7 +668,7 @@ function buildIrcManualInstructions(platform) {
         manualInstructions: [
           "1. Open WSL2 Bash.",
           "2. Run: nano install.sh, paste this script, press Ctrl+O, Enter, Ctrl+X.",
-          "3. Run: bash install.sh",
+          "3. Run: sh install.sh (or: bash install.sh)",
           "4. Return to ElysiumX² (elysium://irc) and press Confirm Daemon."
         ]
       };
