@@ -5,7 +5,45 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { EMOJI_CATEGORIES, expandShortcodes, searchEmojis } from "./emoji.js";
 import { RustCoreBridge, RustCoreError } from "./rust-bridge.js";
-import { extractLinks, renderMessageHtml } from "./sanitize.js";
+import { deriveUnifiedIrcHostId, extractLinks, parseElysiumAddress, renderMessageHtml } from "./sanitize.js";
+
+function lp16(input) {
+  const buf = typeof input === "string" ? Buffer.from(input, "utf8") : Buffer.from(input);
+  const len = Buffer.alloc(2);
+  len.writeUInt16BE(buf.length, 0);
+  return Buffer.concat([len, buf]);
+}
+
+function domainHash(tag, ...parts) {
+  return crypto.createHash("sha3-256").update(Buffer.concat([lp16(tag), ...parts.map(lp16)])).digest();
+}
+
+function loadOrCreateIrcHybridSigningKeys(stateDir) {
+  const keyFile = stateDir ? path.join(stateDir, "irc-hybrid-signing-keys.json") : null;
+  if (keyFile && fs.existsSync(keyFile)) {
+    try {
+      const saved = JSON.parse(fs.readFileSync(keyFile, "utf8"));
+      if (saved.ed25519PrivateKeyPem && saved.ed25519PublicKeyPem && saved.mlDsaPrivateKeyHex && saved.mlDsaPublicKeyHex) {
+        return saved;
+      }
+    } catch {}
+  }
+  const ed = crypto.generateKeyPairSync("ed25519");
+  const ml = crypto.generateKeyPairSync("ml-dsa-65");
+  const keys = {
+    ed25519PrivateKeyPem: ed.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+    ed25519PublicKeyPem: ed.publicKey.export({ type: "spki", format: "pem" }).toString(),
+    mlDsaPrivateKeyHex: Buffer.from(ml.privateKey.export({ type: "pkcs8", format: "der" })).toString("hex"),
+    mlDsaPublicKeyHex: Buffer.from(ml.publicKey.export({ type: "spki", format: "der" })).toString("hex")
+  };
+  if (keyFile) {
+    try {
+      fs.mkdirSync(path.dirname(keyFile), { recursive: true });
+      fs.writeFileSync(keyFile, JSON.stringify(keys, null, 2) + "\n", { mode: 0o600 });
+    } catch {}
+  }
+  return keys;
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, "..", "public");
@@ -324,6 +362,13 @@ export function createIrcServer(options = {}) {
           ok: true,
           service: "dnis-irc",
           version: PKG_VERSION,
+          contractVersion: 2,
+          containerRole: "irc-forum",
+          containerMode: "irc-forum",
+          visibility: ircVisibility,
+          roleVerified: ircRoleVerified,
+          roleRecordDigestHex: ircRoleRecordDigestHex,
+          mlDsaEnabled: true,
           ircNetworkId,
           hostAddress,
           registeredWithRouter: Boolean(routerStatus.registered)
@@ -334,6 +379,19 @@ export function createIrcServer(options = {}) {
           "Cache-Control": "no-store"
         });
         res.end(method === "HEAD" ? undefined : payload);
+        return;
+      }
+
+      if (ircVisibility === "private" && pathname !== "/health" && pathname !== "/api/host/challenge" && pathname !== "/api/host/authenticate" && !isAuthenticatedHost(req)) {
+        const wantsJson = String(req.headers.accept || "").includes("application/json") || pathname.startsWith("/api/");
+        res.writeHead(403, {
+          ...SECURITY_HEADERS,
+          "Content-Type": wantsJson ? "application/json; charset=utf-8" : "text/html; charset=utf-8",
+          "Cache-Control": "no-store"
+        });
+        res.end(wantsJson
+          ? JSON.stringify({ ok: false, error: "Private container", scope: "target-only", canonicalAddress: (routerHostAddress || "").replace(/^elysium-irc:\/\//i, "") })
+          : "<!doctype html><html><body><h1>Private container</h1><p>This IRC forum is owner-only. Blocked for this node only.</p></body></html>");
         return;
       }
 
@@ -787,20 +845,48 @@ export function createIrcServer(options = {}) {
   const routerRetryMs = Number(options.routerRetryMs ?? process.env.DNIS_IRC_ROUTER_RETRY_MS ?? 15000);
   let routerTimer = null;
   let routerHostAddress = null;
-  const routerStatus = { enabled: routerRegistrationEnabled, router: routerUrl, registered: false, attempts: 0, last_error: null, last_registered_at_ms: null };
+  const ircVisibility = (options.visibility ?? process.env.DNIS_CONTAINER_VISIBILITY ?? "public") === "private" ? "private" : "public";
+  const ircHybridKeys = loadOrCreateIrcHybridSigningKeys(options.stateDir);
+  let ircRoleVerified = true;
+  let ircRoleRecordDigestHex = "";
+  if (options.stateDir) {
+    try {
+      const roleFile = path.join(options.stateDir, "container-role.json");
+      if (fs.existsSync(roleFile)) {
+        const rec = JSON.parse(fs.readFileSync(roleFile, "utf8"));
+        if (rec && typeof rec.recordDigestHex === "string") ircRoleRecordDigestHex = rec.recordDigestHex;
+      }
+    } catch {
+      ircRoleVerified = false;
+    }
+  }
+  const routerStatus = { enabled: routerRegistrationEnabled, router: routerUrl, registered: false, attempts: 0, last_error: null, last_registered_at_ms: null, signatureVerified: false };
 
   async function registerWithDnisRouter() {
     if (!routerRegistrationEnabled) return routerStatus;
     routerStatus.attempts += 1;
     try {
+      const endpoint = "http://127.0.0.1:" + listeningPort();
+      const parsedHost = routerHostAddress ? parseElysiumAddress(routerHostAddress) : null;
+      const canonicalHost = parsedHost && parsedHost.kind === "node" ? parsedHost.canonicalAddress : String(routerHostAddress || "").replace(/^elysium-irc:\/\//i, "");
+      const ts = Date.now();
+      const transcript = domainHash("ElysiumX2/DNIS/IrcRouterRegister/v1", "irc", endpoint, canonicalHost, String(ts));
+      const edPriv = crypto.createPrivateKey(ircHybridKeys.ed25519PrivateKeyPem);
+      const mlPriv = crypto.createPrivateKey({ key: Buffer.from(ircHybridKeys.mlDsaPrivateKeyHex, "hex"), format: "der", type: "pkcs8" });
+      const classicalSigBase64 = crypto.sign(null, transcript, edPriv).toString("base64");
+      const pqcSignatureHex = crypto.sign(null, transcript, mlPriv).toString("hex");
       const res = await fetch(routerUrl + "/api/register-service", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           service: "irc",
-          endpoint: "http://127.0.0.1:" + listeningPort(),
+          endpoint,
           hostAddress: routerHostAddress,
-          protocol: "elysium-irc"
+          protocol: "elysium-irc",
+          ircRootClassicalPublicKeyPem: ircHybridKeys.ed25519PublicKeyPem,
+          ircRootPqcPublicKeyHex: ircHybridKeys.mlDsaPublicKeyHex,
+          timestamp: ts,
+          signature: { classicalSigBase64, pqcSignatureHex }
         }),
         signal: AbortSignal.timeout(3000)
       });

@@ -22,6 +22,10 @@ param(
   [string]$RouterUrl = "http://127.0.0.1:17777",
   [string]$KeysDir = "",
   [string]$DataDir = "",
+  [ValidateSet("irc-forum", "linux-kernel")][string]$Role = "irc-forum",
+  [ValidateSet("public", "private")][string]$Visibility = "public",
+  [switch]$Reformat,
+  [ValidateSet("unified", "legacy", "abort")][string]$MigratePrefer = "unified",
   [string]$Source = "",
   [switch]$NoAutostart,
   [switch]$UseWsl
@@ -39,8 +43,18 @@ if ($UseWsl -and (Get-Command wsl -ErrorAction SilentlyContinue)) {
   exit $LASTEXITCODE
 }
 
-$BaseDir = Join-Path $env:USERPROFILE ".elysiumx2-dnis-irc-container"
-if (-not $DataDir) { $DataDir = Join-Path (Join-Path $BaseDir $CleanLabel) "busybox-root" }
+$BaseDir = Join-Path $env:USERPROFILE ".elysiumx2-dnis"
+$UnifiedRoot = Join-Path $BaseDir $CleanLabel
+if (-not $DataDir) { $DataDir = Join-Path $UnifiedRoot "busybox-root" }
+$TombFile = Join-Path $UnifiedRoot "container-tombstone.json"
+if (Test-Path $TombFile) {
+  Write-Host "[irc-install] Detected deleted previous container tombstone; removing leftovers..."
+  foreach ($it in @("busybox-root","keys","irc","container-role.json","container-role-chain.json","container-tombstone.json")) { $p = Join-Path $UnifiedRoot $it; if (Test-Path $p) { Remove-Item -Recurse -Force $p } }
+}
+$RoleFile = Join-Path $UnifiedRoot "container-role.json"
+if ((Test-Path $RoleFile) -and (-not $Reformat)) {
+  try { $r = Get-Content $RoleFile -Raw | ConvertFrom-Json; if ($r.role -and $r.mode -and $r.nodeAddress) { Write-Host "[irc-install] This container is cryptographically already assigned: $($r.role)/$($r.mode) at $($r.nodeAddress)"; exit 0 } } catch {}
+}
 $RepoDir = Join-Path $BaseDir "repo"
 $LogDir  = Join-Path $DataDir "logs"
 $KeyDest = Join-Path $DataDir "keys"

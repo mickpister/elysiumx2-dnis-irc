@@ -1,0 +1,617 @@
+{
+  "schema": "elysiumx2-address-test-vectors/1",
+  "version": 1,
+  "description": "Canonical ElysiumX² DNIS / IRC / Gopher address parser test vectors (48 vectors). Must be byte-identical across all 7 repos.",
+  "vectors": [
+    {
+      "id": "V01",
+      "input": "elysium://maxim.KUz9JL2g3AFo1F.elysium",
+      "expected": {
+        "kind": "node",
+        "scheme": "elysium",
+        "label": "maxim",
+        "nodeId": "KUz9JL2g3AFo1F",
+        "canonicalAddress": "maxim.KUz9JL2g3AFo1F",
+        "displayAddress": "elysium://maxim.KUz9JL2g3AFo1F.elysium",
+        "plane": "auto",
+        "port": null,
+        "path": "/",
+        "query": "",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V02",
+      "input": "elysium://maxim.KUz9JL2g3AFo1F",
+      "expected": {
+        "kind": "node",
+        "scheme": "elysium",
+        "label": "maxim",
+        "nodeId": "KUz9JL2g3AFo1F",
+        "canonicalAddress": "maxim.KUz9JL2g3AFo1F",
+        "displayAddress": "elysium://maxim.KUz9JL2g3AFo1F.elysium",
+        "plane": "auto",
+        "port": null,
+        "path": "/",
+        "query": "",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V03",
+      "input": "maxim.KUz9JL2g3AFo1F.elysium",
+      "expected": {
+        "kind": "node",
+        "scheme": null,
+        "label": "maxim",
+        "nodeId": "KUz9JL2g3AFo1F",
+        "canonicalAddress": "maxim.KUz9JL2g3AFo1F",
+        "displayAddress": "elysium://maxim.KUz9JL2g3AFo1F.elysium",
+        "plane": "auto",
+        "port": null,
+        "path": "/",
+        "query": "",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V04",
+      "input": "maxim.KUz9JL2g3AFo1F",
+      "expected": {
+        "kind": "node",
+        "scheme": null,
+        "label": "maxim",
+        "nodeId": "KUz9JL2g3AFo1F",
+        "canonicalAddress": "maxim.KUz9JL2g3AFo1F",
+        "displayAddress": "elysium://maxim.KUz9JL2g3AFo1F.elysium",
+        "plane": "auto",
+        "port": null,
+        "path": "/",
+        "query": "",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V05",
+      "input": "ELYSIUM://MAXIM.KUz9JL2g3AFo1F.ELYSIUM",
+      "expected": {
+        "kind": "node",
+        "scheme": "elysium",
+        "label": "maxim",
+        "nodeId": "KUz9JL2g3AFo1F",
+        "canonicalAddress": "maxim.KUz9JL2g3AFo1F",
+        "displayAddress": "elysium://maxim.KUz9JL2g3AFo1F.elysium",
+        "plane": "auto",
+        "port": null,
+        "path": "/",
+        "query": "",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V06",
+      "input": "elysium:maxim.KUz9JL2g3AFo1F",
+      "expected": {
+        "kind": "node",
+        "scheme": "elysium",
+        "label": "maxim",
+        "nodeId": "KUz9JL2g3AFo1F",
+        "canonicalAddress": "maxim.KUz9JL2g3AFo1F",
+        "displayAddress": "elysium://maxim.KUz9JL2g3AFo1F.elysium",
+        "plane": "auto",
+        "port": null,
+        "path": "/",
+        "query": "",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V07",
+      "input": "elysium:MAXIM.KUz9JL2g3AFo1F.elysium/docs?v=1#top",
+      "expected": {
+        "kind": "node",
+        "scheme": "elysium",
+        "label": "maxim",
+        "nodeId": "KUz9JL2g3AFo1F",
+        "canonicalAddress": "maxim.KUz9JL2g3AFo1F",
+        "displayAddress": "elysium://maxim.KUz9JL2g3AFo1F.elysium",
+        "plane": "auto",
+        "port": null,
+        "path": "/docs",
+        "query": "?v=1",
+        "fragment": "#top"
+      }
+    },
+    {
+      "id": "V08",
+      "input": "elysium://maxim.KUz9JL2g3AFo1F.elysium.",
+      "expected": {
+        "kind": "node",
+        "scheme": "elysium",
+        "label": "maxim",
+        "nodeId": "KUz9JL2g3AFo1F",
+        "canonicalAddress": "maxim.KUz9JL2g3AFo1F",
+        "displayAddress": "elysium://maxim.KUz9JL2g3AFo1F.elysium",
+        "plane": "auto",
+        "port": null,
+        "path": "/",
+        "query": "",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V09",
+      "input": "maxim.KUz9JL2g3AFo1F.",
+      "expected": {
+        "kind": "node",
+        "scheme": null,
+        "label": "maxim",
+        "nodeId": "KUz9JL2g3AFo1F",
+        "canonicalAddress": "maxim.KUz9JL2g3AFo1F",
+        "displayAddress": "elysium://maxim.KUz9JL2g3AFo1F.elysium",
+        "plane": "auto",
+        "port": null,
+        "path": "/",
+        "query": "",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V10",
+      "input": "dnis://maxim.KUz9JL2g3AFo1F",
+      "expected": {
+        "kind": "node",
+        "scheme": "dnis",
+        "label": "maxim",
+        "nodeId": "KUz9JL2g3AFo1F",
+        "canonicalAddress": "maxim.KUz9JL2g3AFo1F",
+        "displayAddress": "elysium://maxim.KUz9JL2g3AFo1F.elysium",
+        "plane": "auto",
+        "port": null,
+        "path": "/",
+        "query": "",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V11",
+      "input": "DNIS://Maxim.KUz9JL2g3AFo1F.elysium/index.html",
+      "expected": {
+        "kind": "node",
+        "scheme": "dnis",
+        "label": "maxim",
+        "nodeId": "KUz9JL2g3AFo1F",
+        "canonicalAddress": "maxim.KUz9JL2g3AFo1F",
+        "displayAddress": "elysium://maxim.KUz9JL2g3AFo1F.elysium",
+        "plane": "auto",
+        "port": null,
+        "path": "/index.html",
+        "query": "",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V12",
+      "input": "elysium-irc://forum-1.KUz9JL2g3AFo1F.elysium",
+      "expected": {
+        "kind": "node",
+        "scheme": "elysium-irc",
+        "label": "forum-1",
+        "nodeId": "KUz9JL2g3AFo1F",
+        "canonicalAddress": "forum-1.KUz9JL2g3AFo1F",
+        "displayAddress": "elysium-irc://forum-1.KUz9JL2g3AFo1F.elysium",
+        "plane": "irc",
+        "port": null,
+        "path": "/",
+        "query": "",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V13",
+      "input": "ELYSIUM-IRC://Forum-1.KUz9JL2g3AFo1F/rooms/general",
+      "expected": {
+        "kind": "node",
+        "scheme": "elysium-irc",
+        "label": "forum-1",
+        "nodeId": "KUz9JL2g3AFo1F",
+        "canonicalAddress": "forum-1.KUz9JL2g3AFo1F",
+        "displayAddress": "elysium-irc://forum-1.KUz9JL2g3AFo1F.elysium",
+        "plane": "irc",
+        "port": null,
+        "path": "/rooms/general",
+        "query": "",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V14",
+      "input": "gopher://maxim.KUz9JL2g3AFo1F.elysium/1/docs",
+      "expected": {
+        "kind": "node",
+        "scheme": "gopher",
+        "label": "maxim",
+        "nodeId": "KUz9JL2g3AFo1F",
+        "canonicalAddress": "maxim.KUz9JL2g3AFo1F",
+        "displayAddress": "elysium://maxim.KUz9JL2g3AFo1F.elysium",
+        "plane": "gopher",
+        "port": null,
+        "path": "/1/docs",
+        "query": "",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V15",
+      "input": "gopher://maxim.KUz9JL2g3AFo1F/7/search?pqc",
+      "expected": {
+        "kind": "node",
+        "scheme": "gopher",
+        "label": "maxim",
+        "nodeId": "KUz9JL2g3AFo1F",
+        "canonicalAddress": "maxim.KUz9JL2g3AFo1F",
+        "displayAddress": "elysium://maxim.KUz9JL2g3AFo1F.elysium",
+        "plane": "gopher",
+        "port": null,
+        "path": "/7/search",
+        "query": "?pqc",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V16",
+      "input": "https://maxim.KUz9JL2g3AFo1F.elysium/app?x=1&y=2#sec",
+      "expected": {
+        "kind": "node",
+        "scheme": "https",
+        "label": "maxim",
+        "nodeId": "KUz9JL2g3AFo1F",
+        "canonicalAddress": "maxim.KUz9JL2g3AFo1F",
+        "displayAddress": "elysium://maxim.KUz9JL2g3AFo1F.elysium",
+        "plane": "auto",
+        "port": null,
+        "path": "/app",
+        "query": "?x=1&y=2",
+        "fragment": "#sec"
+      }
+    },
+    {
+      "id": "V17",
+      "input": "https://maxim.KUz9JL2g3AFo1F:17777/status",
+      "expected": {
+        "kind": "node",
+        "scheme": "https",
+        "label": "maxim",
+        "nodeId": "KUz9JL2g3AFo1F",
+        "canonicalAddress": "maxim.KUz9JL2g3AFo1F",
+        "displayAddress": "elysium://maxim.KUz9JL2g3AFo1F.elysium",
+        "plane": "auto",
+        "port": 17777,
+        "path": "/status",
+        "query": "",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V18",
+      "input": "elysium://maxim.KUz9JL2g3AFo1F.elysium:8443/a/b?k=V#Frag",
+      "expected": {
+        "kind": "node",
+        "scheme": "elysium",
+        "label": "maxim",
+        "nodeId": "KUz9JL2g3AFo1F",
+        "canonicalAddress": "maxim.KUz9JL2g3AFo1F",
+        "displayAddress": "elysium://maxim.KUz9JL2g3AFo1F.elysium",
+        "plane": "auto",
+        "port": 8443,
+        "path": "/a/b",
+        "query": "?k=V",
+        "fragment": "#Frag"
+      }
+    },
+    {
+      "id": "V19",
+      "input": "elysium://dnis.KUz9JL2g3AFo1F",
+      "expected": {
+        "kind": "node",
+        "scheme": "elysium",
+        "label": "dnis",
+        "nodeId": "KUz9JL2g3AFo1F",
+        "canonicalAddress": "dnis.KUz9JL2g3AFo1F",
+        "displayAddress": "elysium://dnis.KUz9JL2g3AFo1F.elysium",
+        "plane": "auto",
+        "port": null,
+        "path": "/",
+        "query": "",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V20",
+      "input": "a.123456789ABCDE",
+      "expected": {
+        "kind": "node",
+        "scheme": null,
+        "label": "a",
+        "nodeId": "123456789ABCDE",
+        "canonicalAddress": "a.123456789ABCDE",
+        "displayAddress": "elysium://a.123456789ABCDE.elysium",
+        "plane": "auto",
+        "port": null,
+        "path": "/",
+        "query": "",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V21",
+      "input": "a123456789012345678901234567890b.abcdefghijkmnP",
+      "expected": {
+        "kind": "node",
+        "scheme": null,
+        "label": "a123456789012345678901234567890b",
+        "nodeId": "abcdefghijkmnP",
+        "canonicalAddress": "a123456789012345678901234567890b.abcdefghijkmnP",
+        "displayAddress": "elysium://a123456789012345678901234567890b.abcdefghijkmnP.elysium",
+        "plane": "auto",
+        "port": null,
+        "path": "/",
+        "query": "",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V22",
+      "input": "  elysium://maxim.KUz9JL2g3AFo1F.elysium  ",
+      "expected": {
+        "kind": "node",
+        "scheme": "elysium",
+        "label": "maxim",
+        "nodeId": "KUz9JL2g3AFo1F",
+        "canonicalAddress": "maxim.KUz9JL2g3AFo1F",
+        "displayAddress": "elysium://maxim.KUz9JL2g3AFo1F.elysium",
+        "plane": "auto",
+        "port": null,
+        "path": "/",
+        "query": "",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V23",
+      "input": "maxim.kuz9jL2g3afo1f.elysium",
+      "expected": {
+        "kind": "node",
+        "scheme": null,
+        "label": "maxim",
+        "nodeId": "kuz9jL2g3afo1f",
+        "canonicalAddress": "maxim.kuz9jL2g3afo1f",
+        "displayAddress": "elysium://maxim.kuz9jL2g3afo1f.elysium",
+        "plane": "auto",
+        "port": null,
+        "path": "/",
+        "query": "",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V24",
+      "input": "my-node-99.99999999999999/path/to/file.txt",
+      "expected": {
+        "kind": "node",
+        "scheme": null,
+        "label": "my-node-99",
+        "nodeId": "99999999999999",
+        "canonicalAddress": "my-node-99.99999999999999",
+        "displayAddress": "elysium://my-node-99.99999999999999.elysium",
+        "plane": "auto",
+        "port": null,
+        "path": "/path/to/file.txt",
+        "query": "",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V25",
+      "input": "elysium://dnis",
+      "expected": {
+        "kind": "internal-page",
+        "scheme": "elysium",
+        "page": "dnis",
+        "path": "/",
+        "query": "",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V26",
+      "input": "elysium://irc",
+      "expected": {
+        "kind": "internal-page",
+        "scheme": "elysium",
+        "page": "irc",
+        "path": "/",
+        "query": "",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V27",
+      "input": "ELYSIUM://NewTab/home?tab=1",
+      "expected": {
+        "kind": "internal-page",
+        "scheme": "elysium",
+        "page": "newtab",
+        "path": "/home",
+        "query": "?tab=1",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V28",
+      "input": "elysium:settings",
+      "expected": {
+        "kind": "internal-page",
+        "scheme": "elysium",
+        "page": "settings",
+        "path": "/",
+        "query": "",
+        "fragment": ""
+      }
+    },
+    {
+      "id": "V29",
+      "input": "elysium://maxim.KUz9JL2g3AFo1",
+      "expected": {
+        "kind": "blocked",
+        "reason": "invalid-node-id-length"
+      }
+    },
+    {
+      "id": "V30",
+      "input": "elysium://maxim.KUz9JL2g3AFo1FF",
+      "expected": {
+        "kind": "blocked",
+        "reason": "invalid-node-id-length"
+      }
+    },
+    {
+      "id": "V31",
+      "input": "elysium://maxim.0Uz9JL2g3AFo1F",
+      "expected": {
+        "kind": "blocked",
+        "reason": "invalid-base58-char"
+      }
+    },
+    {
+      "id": "V32",
+      "input": "elysium://maxim.OUz9JL2g3AFo1F",
+      "expected": {
+        "kind": "blocked",
+        "reason": "invalid-base58-char"
+      }
+    },
+    {
+      "id": "V33",
+      "input": "elysium://maxim.IUz9JL2g3AFo1F",
+      "expected": {
+        "kind": "blocked",
+        "reason": "invalid-base58-char"
+      }
+    },
+    {
+      "id": "V34",
+      "input": "elysium://maxim.lUz9JL2g3AFo1F",
+      "expected": {
+        "kind": "blocked",
+        "reason": "invalid-base58-char"
+      }
+    },
+    {
+      "id": "V35",
+      "input": "dnis://-badlabel.KUz9JL2g3AFo1F",
+      "expected": {
+        "kind": "blocked",
+        "reason": "invalid-label"
+      }
+    },
+    {
+      "id": "V36",
+      "input": "dnis://badlabel-.KUz9JL2g3AFo1F",
+      "expected": {
+        "kind": "blocked",
+        "reason": "invalid-label"
+      }
+    },
+    {
+      "id": "V37",
+      "input": "elysium://a12345678901234567890123456789012.KUz9JL2g3AFo1F",
+      "expected": {
+        "kind": "blocked",
+        "reason": "invalid-label"
+      }
+    },
+    {
+      "id": "V38",
+      "input": "elysium://127.0.0.1",
+      "expected": {
+        "kind": "blocked",
+        "reason": "invalid-host"
+      }
+    },
+    {
+      "id": "V39",
+      "input": "elysium://example.com",
+      "expected": {
+        "kind": "blocked",
+        "reason": "invalid-host"
+      }
+    },
+    {
+      "id": "V40",
+      "input": "elysium-irc://maxim.short",
+      "expected": {
+        "kind": "blocked",
+        "reason": "invalid-node-id-length"
+      }
+    },
+    {
+      "id": "V41",
+      "input": "elysium://",
+      "expected": {
+        "kind": "blocked",
+        "reason": "empty-host"
+      }
+    },
+    {
+      "id": "V42",
+      "input": "elysium://maxim.KUz9JL2g3AFo1F.other",
+      "expected": {
+        "kind": "blocked",
+        "reason": "invalid-tld"
+      }
+    },
+    {
+      "id": "V43",
+      "input": "example.com",
+      "expected": {
+        "kind": "passthrough"
+      }
+    },
+    {
+      "id": "V44",
+      "input": "https://example.com/path",
+      "expected": {
+        "kind": "passthrough"
+      }
+    },
+    {
+      "id": "V45",
+      "input": "gopher://gopher.floodgap.com/1/",
+      "expected": {
+        "kind": "passthrough"
+      }
+    },
+    {
+      "id": "V46",
+      "input": "maxim.short.elysium",
+      "expected": {
+        "kind": "passthrough"
+      }
+    },
+    {
+      "id": "V47",
+      "input": "how to run busybox",
+      "expected": {
+        "kind": "passthrough"
+      }
+    },
+    {
+      "id": "V48",
+      "input": "maxim.0Uz9JL2g3AFo1F",
+      "expected": {
+        "kind": "passthrough"
+      }
+    }
+  ]
+}

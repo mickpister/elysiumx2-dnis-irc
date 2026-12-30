@@ -135,3 +135,10 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Label elysium-hub
 ```
 
 The installer builds the Rust core, creates an isolated BusyBox root in `~/.elysiumx2-dnis-irc-container/<label>/busybox-root` (completely separate from the DNIS web container), registers platform auto-start hooks, starts the IRC daemon on `127.0.0.1:17780`, auto-registers with the DNIS router on `127.0.0.1:17777`, and waits for `GET http://127.0.0.1:17780/health` to return `200 OK`.
+
+## Unified Container v2, ML-DSA-65 Router Registration & Persistence
+
+- **Unified Container Root**: `scripts/install.sh` and `scripts/install.ps1` use `~/.elysiumx2-dnis/<label>/` and perform copy-based migration from legacy `~/.elysiumx2-dnis-irc-container/<label>/busybox-root` without deleting legacy data.
+- **Public / Private IRC Forum (`--visibility public|private`)**: Private forums return HTTP 403 `Private container` (per-target fail-closed) to unauthenticated callers while remaining accessible to the authenticated root host.
+- **Signed Hybrid Router Registration**: `POST /api/register-service` to the local DNIS router is signed with both Ed25519 and FIPS 204 ML-DSA-65 (`mlDsaEnabled: true` in `/health` v2).
+- **Persistence & Reinstall Cleanup**: Existing signed roles are auto-detected (`This container is cryptographically already assigned: ...`); deleted containers carrying a signed `container-tombstone.json` are automatically cleaned on reinstall.

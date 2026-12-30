@@ -34,3 +34,4 @@ export async function startEmbeddedIrcDaemon(options = {}) {
 }
 
 export { createIrcServer };
+export { parseElysiumAddress, deriveUnifiedIrcHostId, sanitizeUrl } from "./sanitize.js";

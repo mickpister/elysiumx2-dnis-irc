@@ -55,6 +55,10 @@ AUTO_RECOVERY="${DNIS_IRC_AUTO_RECOVERY:-off}"
 SOURCE_DIR="${DNIS_IRC_SOURCE_DIR:-}"
 NO_AUTOSTART=0
 NO_DEPS=0
+CONTAINER_ROLE="${DNIS_CONTAINER_ROLE:-irc-forum}"
+CONTAINER_VISIBILITY="${DNIS_CONTAINER_VISIBILITY:-public}"
+REFORMAT=0
+MIGRATE_PREFER="${DNIS_MIGRATE_PREFER:-}"
 
 # Print a value as a single-quoted POSIX shell word. The trailing marker preserves newlines.
 sh_quote() {
@@ -85,7 +89,7 @@ runner_shell() {
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --label|--port|--router-url|--keys-dir|--data-dir|--auto-recovery|--source)
+    --label|--port|--router-url|--keys-dir|--data-dir|--auto-recovery|--source|--role|--visibility|--migrate-prefer)
       if [ "$#" -lt 2 ]; then
         echo "[irc-install] ERROR: $1 requires a value." >&2
         exit 1
@@ -100,6 +104,10 @@ while [ "$#" -gt 0 ]; do
     --data-dir) DATA_DIR="${2:-}"; shift 2 ;;
     --auto-recovery) AUTO_RECOVERY="${2:-}"; shift 2 ;;
     --source) SOURCE_DIR="${2:-}"; shift 2 ;;
+    --role) CONTAINER_ROLE="$2"; shift 2 ;;
+    --visibility) CONTAINER_VISIBILITY="$2"; shift 2 ;;
+    --reformat) REFORMAT=1; shift ;;
+    --migrate-prefer) MIGRATE_PREFER="$2"; shift 2 ;;
     --no-autostart) NO_AUTOSTART=1; shift ;;
     --no-deps) NO_DEPS=1; shift ;;
     -h|--help)
@@ -116,8 +124,58 @@ done
 LABEL="$(printf '%s' "$LABEL" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g; s/^-*//; s/-*$//')"
 [ -n "$LABEL" ] || LABEL="elysium-hub"
 
-BASE_DIR="$HOME/.elysiumx2-dnis-irc-container"
-[ -n "$DATA_DIR" ] || DATA_DIR="$BASE_DIR/$LABEL/busybox-root"
+BASE_DIR="$HOME/.elysiumx2-dnis"
+UNIFIED_ROOT="$BASE_DIR/$LABEL"
+[ -n "$DATA_DIR" ] || DATA_DIR="$UNIFIED_ROOT/busybox-root"
+LEGACY_IRC_ROOT="$HOME/.elysiumx2-dnis-irc-container/$LABEL/busybox-root"
+# PLAN-v2 §1b: cryptographically verify signed tombstone before removing leftovers (fail-closed on forged tombstone)
+if [ -f "$UNIFIED_ROOT/container-tombstone.json" ]; then
+  if node --input-type=module -e '
+    import fs from "node:fs"; import crypto from "node:crypto";
+    const dir = process.argv[1];
+    const t = JSON.parse(fs.readFileSync(dir + "/container-tombstone.json", "utf8"));
+    if (!t || t.schema !== "elysiumx2-dnis-container-tombstone/1" || !t.signature || !t.issuerClassicalPublicKeyPem || !t.issuerPqcPublicKeyHex) process.exit(1);
+    const lp16 = (x) => { const b = typeof x === "string" ? Buffer.from(x, "utf8") : Buffer.from(x); const l = Buffer.alloc(2); l.writeUInt16BE(b.length, 0); return Buffer.concat([l, b]); };
+    const dh = (tag, ...parts) => crypto.createHash("sha3-256").update(Buffer.concat([lp16(tag), ...parts.map(lp16)])).digest();
+    const pem = String(t.issuerClassicalPublicKeyPem).replace(/\r\n/g, "\n");
+    const pqc = String(t.issuerPqcPublicKeyHex).toLowerCase();
+    const msg = dh("ElysiumX2/DNIS/ContainerTombstone/v1", t.schema, t.nodeAddress, t.role, t.mode, t.visibility, t.deletedRoleDigestHex, String(t.deletedSequence), t.genesisAnchor, String(t.deletedAt), t.challengeId, t.nonceHex, pem, pqc);
+    const h1 = dh("ElysiumX2/HybridSig/v1", t.signature.suiteId, pqc, msg);
+    const edOk = crypto.verify(null, h1, crypto.createPublicKey(pem), Buffer.from(t.signature.classicalSigBase64, "base64"));
+    const h2 = dh("ElysiumX2/HybridSig/ML-DSA-65/v2", h1, Buffer.from(t.signature.classicalSigBase64, "base64"));
+    const mlOk = crypto.verify(null, h2, crypto.createPublicKey({ key: Buffer.from(pqc, "hex"), format: "der", type: "spki" }), Buffer.from(t.signature.pqcSignatureHex, "hex"));
+    const expDig = dh("ElysiumX2/DNIS/ContainerTombstoneDigest/v1", msg.toString("hex"), t.signature.classicalSigBase64, t.signature.pqcSignatureHex).toString("hex");
+    if (!edOk || !mlOk || expDig !== t.tombstoneDigestHex) process.exit(1);
+  ' "$UNIFIED_ROOT" 2>/dev/null; then
+    echo "[irc-install] Verified signed deletion tombstone in $UNIFIED_ROOT; removing leftover files..."
+    rm -rf "$UNIFIED_ROOT/busybox-root" "$UNIFIED_ROOT/keys" "$UNIFIED_ROOT/irc" "$UNIFIED_ROOT/container-role.json" "$UNIFIED_ROOT/container-role-chain.json" "$UNIFIED_ROOT/container-tombstone.json"
+  else
+    echo "[irc-install] ERROR: container-tombstone.json failed hybrid cryptographic verification — refusing to wipe container." >&2
+    exit 1
+  fi
+fi
+# CONTRACT-v2 §1.4: auto-detect already assigned container
+if [ -f "$UNIFIED_ROOT/container-role.json" ] && [ "$REFORMAT" -ne 1 ]; then
+  ASSIGNED_INFO="$(node -e 'const fs=require("fs");try{const r=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));if(r&&r.role&&r.mode&&r.nodeAddress){console.log(r.role+"/"+r.mode+" at "+r.nodeAddress);}}catch{}' "$UNIFIED_ROOT/container-role.json" 2>/dev/null || true)"
+  if [ -n "$ASSIGNED_INFO" ]; then
+    echo "[irc-install] This container is cryptographically already assigned: $ASSIGNED_INFO"
+    exit 0
+  fi
+fi
+# CONTRACT-v2 §7.1: copy-based legacy migration (NEVER deletes legacy dir)
+if [ -d "$LEGACY_IRC_ROOT" ]; then
+  mkdir -p "$DATA_DIR"
+  if [ -z "$(ls -A "$DATA_DIR" 2>/dev/null || true)" ]; then
+    echo "[irc-install] Migrating legacy IRC busybox-root (copy-only; legacy preserved): $LEGACY_IRC_ROOT -> $DATA_DIR"
+    cp -R "$LEGACY_IRC_ROOT/." "$DATA_DIR/"
+  elif [ "$MIGRATE_PREFER" = "legacy" ]; then
+    cp -R "$DATA_DIR" "$DATA_DIR.backup-$(date +%s)"
+    cp -R "$LEGACY_IRC_ROOT/." "$DATA_DIR/"
+  elif [ "$MIGRATE_PREFER" = "abort" ]; then
+    echo "[irc-install] Migration aborted by root host."
+    exit 1
+  fi
+fi
 INSTALL_REPO_DIR="$BASE_DIR/repo"
 
 log() { printf '[irc-install] %s\n' "$*"; }
