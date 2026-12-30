@@ -9,6 +9,13 @@ import { extractLinks, renderMessageHtml } from "./sanitize.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, "..", "public");
+const PKG_VERSION = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.resolve(__dirname, "..", "..", "package.json"), "utf8")).version || "1.0.0";
+  } catch {
+    return "1.0.0";
+  }
+})();
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -309,6 +316,26 @@ export function createIrcServer(options = {}) {
       const parsedUrl = new URL(req.url || "/", "http://" + (req.headers.host || "127.0.0.1"));
       const pathname = parsedUrl.pathname;
       const method = req.method || "GET";
+
+      if ((method === "GET" || method === "HEAD") && pathname === "/health") {
+        const hostAddress = routerHostAddress || "";
+        const ircNetworkId = hostAddress.replace(/^elysium-irc:\/\//i, "");
+        const payload = JSON.stringify({
+          ok: true,
+          service: "dnis-irc",
+          version: PKG_VERSION,
+          ircNetworkId,
+          hostAddress,
+          registeredWithRouter: Boolean(routerStatus.registered)
+        });
+        res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store"
+        });
+        res.end(method === "HEAD" ? undefined : payload);
+        return;
+      }
 
       if (method === "GET" && pathname === "/api/events") {
         res.writeHead(200, {
@@ -817,8 +844,8 @@ export function createIrcServer(options = {}) {
     async start() {
       bridge.start();
       const ident = await bridge.call("get_identity");
+      routerHostAddress = ident?.certificate?.address || null;
       writeLocalAutoSignToken();
-      startRouterRegistration(ident?.certificate?.address || null);
       await new Promise((resolve, reject) => {
         server.once("error", reject);
         server.listen(port, host, () => {
@@ -830,6 +857,7 @@ export function createIrcServer(options = {}) {
           resolve();
         });
       });
+      startRouterRegistration(routerHostAddress);
       return actualUrl;
     },
     async stop() {

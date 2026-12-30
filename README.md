@@ -116,3 +116,22 @@ Only the sole root-certificate host admin (after **Host Root Unlock**) sees **Ch
 ## License
 
 MIT License — see [LICENSE](./LICENSE).
+
+
+## Automated & Fallback Installation (`scripts/install.sh` / `scripts/install.ps1`)
+
+Run the idempotent installer on **Termux (Android)**, **iSH (iOS Alpine)**, **Linux (Debian/Ubuntu/Fedora/Arch)**, or **macOS**:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mickpister/elysiumx2-dnis-irc/main/scripts/install.sh -o install.sh
+bash install.sh --label elysium-hub
+```
+
+On **Windows (PowerShell or WSL2)**:
+
+```powershell
+Invoke-WebRequest https://raw.githubusercontent.com/mickpister/elysiumx2-dnis-irc/main/scripts/install.ps1 -OutFile install.ps1
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Label elysium-hub
+```
+
+The installer builds the Rust core, creates an isolated BusyBox root in `~/.elysiumx2-dnis-irc-container/<label>/busybox-root` (completely separate from the DNIS web container), registers platform auto-start hooks, starts the IRC daemon on `127.0.0.1:17780`, auto-registers with the DNIS router on `127.0.0.1:17777`, and waits for `GET http://127.0.0.1:17780/health` to return `200 OK`.

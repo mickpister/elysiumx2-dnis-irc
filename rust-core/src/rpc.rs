@@ -280,10 +280,11 @@ pub fn handle_rpc_request(engine: &mut IrcEngine, req: RpcRequest) -> RpcRespons
                 .and_then(|v| v.as_u64())
                 .map(|n| n as u8)
                 .unwrap_or(DEFAULT_GOSSIP_TTL);
-            let frame = GarlicFrame::seal(
+            let frame = GarlicFrame::seal_encrypted(
+                engine.session_garlic_key(),
                 &engine.certificate().address,
                 payload_type,
-                payload_json.to_string(),
+                payload_json,
                 hop_ttl,
                 now_ms(),
             );

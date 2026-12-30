@@ -241,6 +241,8 @@ pub struct IrcEngine {
     live_session_id: String,
     /// Session-scoped shared files, strictly volatile RAM.
     shared_files: Vec<crate::files::StoredFile>,
+    /// Per-session 256-bit key for authenticated GarlicFrame encryption.
+    session_garlic_key: [u8; 32],
 }
 
 pub const HOST_CHALLENGE_TTL_MS: u64 = 60_000;
@@ -314,6 +316,11 @@ impl IrcEngine {
             container_port: None,
             live_session_id: crate::files::new_live_session_id(),
             shared_files: Vec::new(),
+            session_garlic_key: {
+                let mut k = [0u8; 32];
+                rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut k);
+                k
+            },
         };
         engine.init_recovery();
         engine
@@ -326,6 +333,10 @@ impl IrcEngine {
 
     pub fn certificate(&self) -> &RootCertificate {
         &self.identity.certificate
+    }
+
+    pub fn session_garlic_key(&self) -> &[u8; 32] {
+        &self.session_garlic_key
     }
 
     pub fn host_nick(&self) -> &str {
@@ -627,10 +638,11 @@ impl IrcEngine {
         })
         .to_string();
 
-        let frame = GarlicFrame::seal(
+        let frame = GarlicFrame::seal_encrypted(
+            &self.session_garlic_key,
             &self.identity.certificate.address,
             "chat",
-            payload_json,
+            &payload_json,
             DEFAULT_GOSSIP_TTL,
             now,
         );
@@ -923,10 +935,11 @@ impl IrcEngine {
             }
         };
 
-        let frame = GarlicFrame::seal(
+        let frame = GarlicFrame::seal_encrypted(
+            &self.session_garlic_key,
             &self.identity.certificate.address,
             "moderation",
-            serde_json::json!({
+            &serde_json::json!({
                 "action": action,
                 "summary": summary,
                 "nonce": req.nonce,

@@ -32,5 +32,11 @@
     "emoji-chat",
     "sovereign-hosting"
   ],
-  "license": "MIT"
+  "license": "MIT",
+  "main": "./web/src/index.js",
+  "exports": {
+    ".": "./web/src/index.js",
+    "./server": "./web/src/server.js",
+    "./wizard-script": "./web/src/wizard-script.js"
+  }
 }

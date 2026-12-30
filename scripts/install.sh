@@ -1,0 +1,332 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# ElysiumX² DNIS IRC Container — Full Installer & Auto-Start Script (install.sh)
+# ==============================================================================
+# Repository : https://github.com/mickpister/elysiumx2-dnis-irc
+# Port       : 17780 (isolated BusyBox IRC container; registers with 127.0.0.1:17777)
+# Health     : http://127.0.0.1:17780/health
+# Isolation  : ~/.elysiumx2-dnis-irc-container/<label>/busybox-root/ (separate from DNIS web container)
+# Storage    : Volatile RAM chat & 10 MB session-scoped files (Auto-Recovery OFF by default)
+#
+# HOW TO RUN (FALLBACK / MANUAL INSTRUCTIONS):
+#   Android (Termux):
+#     1. Open Termux, save or paste this script:
+#          nano install.sh   (paste script, Ctrl+O, Enter, Ctrl+X)
+#     2. Run:
+#          bash install.sh --label elysium-hub
+#
+#   iOS (iSH Shell - Alpine):
+#     1. Open iSH, run: apk add --no-cache bash curl
+#     2. Paste script: vi install.sh
+#     3. Run: bash install.sh --label elysium-hub
+#
+#   Linux & macOS:
+#     bash install.sh --label elysium-hub
+#
+#   VPN / PROXY NOTE:
+#     If a VPN, proxy or web forwarding is active, the daemon may not configure
+#     or sync with your container (Termux, iSH or local). Pause it, or exclude
+#     Termux and ElysiumX² from it (split tunneling), then press Confirm Daemon.
+#
+# FLAGS:
+#   --label <name>            IRC hub label (default: elysium-hub)
+#   --port <port>             Local IRC daemon port (default: 17780)
+#   --router-url <url>        Local DNIS router URL (default: http://127.0.0.1:17777)
+#   --keys-dir <path>         Optional dir with exported root-cert.pem / root-key.pem
+#   --data-dir <path>         Isolated BusyBox root (default: ~/.elysiumx2-dnis-irc-container/<label>/busybox-root)
+#   --auto-recovery <on|off>  Container snapshot Auto-Recovery (default: off)
+#   --source <local-path>     Use a local repo checkout instead of git clone
+#   --no-autostart            Write service unit files without enabling systemd/launchd
+#   --no-deps                 Skip OS package manager installation
+# ==============================================================================
+set -euo pipefail
+
+REPO_URL="${DNIS_IRC_REPO_URL:-https://github.com/mickpister/elysiumx2-dnis-irc.git}"
+LABEL="${DNIS_IRC_LABEL:-elysium-hub}"
+PORT="${DNIS_IRC_PORT:-17780}"
+ROUTER_URL="${DNIS_ROUTER_URL:-http://127.0.0.1:17777}"
+KEYS_DIR="${DNIS_IRC_KEYS_DIR:-}"
+DATA_DIR="${DNIS_IRC_DATA_DIR:-}"
+AUTO_RECOVERY="${DNIS_IRC_AUTO_RECOVERY:-off}"
+SOURCE_DIR="${DNIS_IRC_SOURCE_DIR:-}"
+NO_AUTOSTART=0
+NO_DEPS=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --label) LABEL="$2"; shift 2 ;;
+    --port) PORT="$2"; shift 2 ;;
+    --router-url) ROUTER_URL="$2"; shift 2 ;;
+    --keys-dir) KEYS_DIR="$2"; shift 2 ;;
+    --data-dir) DATA_DIR="$2"; shift 2 ;;
+    --auto-recovery) AUTO_RECOVERY="$2"; shift 2 ;;
+    --source) SOURCE_DIR="$2"; shift 2 ;;
+    --no-autostart) NO_AUTOSTART=1; shift ;;
+    --no-deps) NO_DEPS=1; shift ;;
+    -h|--help)
+      sed -n '2,42p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "[irc-install] Unknown argument: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+LABEL="$(printf '%s' "$LABEL" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g; s/^-*//; s/-*$//')"
+[ -n "$LABEL" ] || LABEL="elysium-hub"
+
+BASE_DIR="$HOME/.elysiumx2-dnis-irc-container"
+[ -n "$DATA_DIR" ] || DATA_DIR="$BASE_DIR/$LABEL/busybox-root"
+INSTALL_REPO_DIR="$BASE_DIR/repo"
+
+log() { printf '[irc-install] %s\n' "$*"; }
+
+detect_platform() {
+  if [ -n "${TERMUX_VERSION:-}" ] || [ -d "/data/data/com.termux/files/usr" ]; then
+    echo "termux"
+  elif [ "$(uname -s)" = "Darwin" ]; then
+    echo "macos"
+  elif [ -f /etc/alpine-release ]; then
+    echo "alpine"
+  elif command -v apt-get >/dev/null 2>&1; then
+    echo "debian"
+  elif command -v dnf >/dev/null 2>&1; then
+    echo "fedora"
+  elif command -v pacman >/dev/null 2>&1; then
+    echo "arch"
+  else
+    echo "linux"
+  fi
+}
+
+PLATFORM="$(detect_platform)"
+log "Detected platform: $PLATFORM (label=$LABEL, port=$PORT, busybox-root=$DATA_DIR)"
+
+install_deps() {
+  if [ "$NO_DEPS" -eq 1 ]; then
+    log "Skipping dependency installation (--no-deps)."
+    return 0
+  fi
+  case "$PLATFORM" in
+    termux)
+      pkg update -y || true
+      pkg install -y nodejs git busybox curl rust || true
+      ;;
+    alpine)
+      apk update || true
+      apk add --no-cache nodejs npm git busybox curl bash rust cargo build-base || true
+      ;;
+    debian)
+      if ! command -v node >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; then
+        local sudo_cmd=""
+        if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then sudo_cmd="sudo"; fi
+        $sudo_cmd apt-get update -y || true
+        $sudo_cmd apt-get install -y git curl busybox build-essential ca-certificates nodejs npm || true
+        if ! command -v cargo >/dev/null 2>&1; then
+          $sudo_cmd apt-get install -y cargo rustc || true
+        fi
+      fi
+      ;;
+    fedora)
+      if ! command -v node >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then
+        local sudo_cmd=""
+        if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then sudo_cmd="sudo"; fi
+        $sudo_cmd dnf install -y git curl busybox nodejs npm rust cargo gcc || true
+      fi
+      ;;
+    arch)
+      if ! command -v node >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then
+        local sudo_cmd=""
+        if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then sudo_cmd="sudo"; fi
+        $sudo_cmd pacman -Sy --noconfirm git curl busybox nodejs npm rust base-devel || true
+      fi
+      ;;
+    macos)
+      if command -v brew >/dev/null 2>&1; then
+        command -v node >/dev/null 2>&1 || brew install node || true
+        command -v cargo >/dev/null 2>&1 || brew install rust || true
+        command -v git >/dev/null 2>&1 || brew install git || true
+      fi
+      ;;
+  esac
+
+  command -v node >/dev/null 2>&1 || { log "ERROR: Node.js (>=24) is required."; exit 1; }
+  log "Node.js version: $(node -v)"
+}
+
+install_deps
+
+# 1. Create isolated BusyBox IRC container root (separate from ~/.elysiumx2-dnis/)
+umask 077
+mkdir -p "$BASE_DIR" "$DATA_DIR/bin" "$DATA_DIR/data" "$DATA_DIR/keys" "$DATA_DIR/logs" "$DATA_DIR/tmp"
+chmod 700 "$DATA_DIR" "$DATA_DIR/data" "$DATA_DIR/keys" "$DATA_DIR/logs"
+if command -v busybox >/dev/null 2>&1; then
+  ln -sf "$(command -v busybox)" "$DATA_DIR/bin/busybox"
+fi
+
+# 2. Clone / update or copy local source
+if [ -n "$SOURCE_DIR" ]; then
+  log "Syncing from local source: $SOURCE_DIR"
+  mkdir -p "$INSTALL_REPO_DIR"
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a --delete --exclude '.git' "$SOURCE_DIR/" "$INSTALL_REPO_DIR/"
+  else
+    rm -rf "$INSTALL_REPO_DIR"
+    mkdir -p "$INSTALL_REPO_DIR"
+    cp -R "$SOURCE_DIR/." "$INSTALL_REPO_DIR/"
+    rm -rf "$INSTALL_REPO_DIR/.git"
+  fi
+else
+  if [ -d "$INSTALL_REPO_DIR/.git" ]; then
+    log "Updating existing repo in $INSTALL_REPO_DIR..."
+    git -C "$INSTALL_REPO_DIR" fetch --depth 1 origin main && git -C "$INSTALL_REPO_DIR" reset --hard origin/main
+  else
+    log "Cloning $REPO_URL into $INSTALL_REPO_DIR..."
+    rm -rf "$INSTALL_REPO_DIR"
+    git clone --depth 1 "$REPO_URL" "$INSTALL_REPO_DIR"
+  fi
+fi
+
+# 3. Build Rust core binary if not already present
+cd "$INSTALL_REPO_DIR"
+RUST_BIN="$INSTALL_REPO_DIR/rust-core/target/release/dnis-irc-core"
+if [ ! -x "$RUST_BIN" ]; then
+  command -v cargo >/dev/null 2>&1 || { log "ERROR: Rust/cargo is required to build rust-core."; exit 1; }
+  log "Building memory-safe Rust IRC core..."
+  cargo build --release --manifest-path rust-core/Cargo.toml
+fi
+
+# 4. Place exported host root-certificate keys if provided
+if [ -n "$KEYS_DIR" ] && [ -d "$KEYS_DIR" ]; then
+  log "Placing keys from $KEYS_DIR into $DATA_DIR/keys (mode 0600)..."
+  for f in "$KEYS_DIR"/*; do
+    [ -f "$f" ] || continue
+    cp "$f" "$DATA_DIR/keys/$(basename "$f")"
+    chmod 600 "$DATA_DIR/keys/$(basename "$f")"
+  done
+fi
+
+# 5. Write deterministic runner script
+NODE_BIN="$(command -v node)"
+RUN_SCRIPT="$DATA_DIR/run-irc-daemon.sh"
+{
+  printf '#!/usr/bin/env bash\n'
+  printf 'set -euo pipefail\n'
+  printf 'export DNIS_ROUTER_URL=%q\n' "$ROUTER_URL"
+  printf 'export DNIS_IRC_DATA_DIR=%q\n' "$DATA_DIR/data"
+  printf 'export DNIS_IRC_KEYS_DIR=%q\n' "$DATA_DIR/keys"
+  printf 'export DNIS_IRC_AUTO_RECOVERY=%q\n' "$AUTO_RECOVERY"
+  printf 'exec %q %q --host 127.0.0.1 --port %q --label %q --data-dir %q --keys-dir %q --router-url %q\n' \
+    "$NODE_BIN" "$INSTALL_REPO_DIR/web/src/cli.js" "$PORT" "$LABEL" "$DATA_DIR/data" "$DATA_DIR/keys" "$ROUTER_URL"
+} > "$RUN_SCRIPT"
+chmod 700 "$RUN_SCRIPT"
+
+# 6. Install auto-start service per platform
+install_autostart() {
+  case "$PLATFORM" in
+    termux)
+      if [ -n "${PREFIX:-}" ]; then
+        local svc_dir="$PREFIX/var/service/elysiumx2-dnis-irc-$LABEL"
+        mkdir -p "$svc_dir/log"
+        printf '#!/data/data/com.termux/files/usr/bin/sh\nexec %s\n' "$RUN_SCRIPT" > "$svc_dir/run"
+        chmod 700 "$svc_dir/run"
+      fi
+      mkdir -p "$HOME/.termux/boot"
+      printf '#!/data/data/com.termux/files/usr/bin/sh\ntermux-wake-lock || true\nnohup %s > %s/logs/irc.log 2>&1 &\n' "$RUN_SCRIPT" "$DATA_DIR" > "$HOME/.termux/boot/elysiumx2-dnis-irc-$LABEL.sh"
+      chmod 700 "$HOME/.termux/boot/elysiumx2-dnis-irc-$LABEL.sh"
+      log "Installed Termux service + Termux:Boot hook."
+      ;;
+    macos)
+      local plist_dir="$HOME/Library/LaunchAgents"
+      local plist="$plist_dir/io.elysiumx2.dnis-irc.$LABEL.plist"
+      mkdir -p "$plist_dir"
+      cat > "$plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>io.elysiumx2.dnis-irc.$LABEL</string>
+  <key>ProgramArguments</key><array><string>$RUN_SCRIPT</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>$DATA_DIR/logs/irc.log</string>
+  <key>StandardErrorPath</key><string>$DATA_DIR/logs/irc.log</string>
+</dict></plist>
+PLIST
+      if [ "$NO_AUTOSTART" -eq 0 ] && command -v launchctl >/dev/null 2>&1; then
+        launchctl unload "$plist" 2>/dev/null || true
+        launchctl load "$plist" 2>/dev/null || true
+      fi
+      log "Installed macOS LaunchAgent: $plist"
+      ;;
+    alpine)
+      log "iSH/Alpine detected: wrote runner $RUN_SCRIPT"
+      ;;
+    *)
+      local unit_dir="$HOME/.config/systemd/user"
+      local unit_file="$unit_dir/elysiumx2-dnis-irc-$LABEL.service"
+      mkdir -p "$unit_dir"
+      cat > "$unit_file" <<UNIT
+[Unit]
+Description=ElysiumX2 DNIS IRC BusyBox Container Daemon ($LABEL)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=$RUN_SCRIPT
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+UNIT
+      if [ "$NO_AUTOSTART" -eq 0 ] && command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+        systemctl --user daemon-reload || true
+        systemctl --user enable "elysiumx2-dnis-irc-$LABEL.service" || true
+      fi
+      log "Installed systemd --user unit: $unit_file"
+      ;;
+  esac
+}
+
+install_autostart
+
+# 7. Idempotent start
+PID_FILE="$DATA_DIR/daemon.pid"
+if [ -f "$PID_FILE" ]; then
+  OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+  if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+    log "Stopping previous IRC daemon PID $OLD_PID for clean idempotent restart..."
+    kill "$OLD_PID" 2>/dev/null || true
+    sleep 1
+  fi
+fi
+
+log "Starting isolated BusyBox IRC daemon on 127.0.0.1:$PORT..."
+nohup "$RUN_SCRIPT" > "$DATA_DIR/logs/irc.log" 2>&1 </dev/null &
+NEW_PID="$!"
+printf '%s\n' "$NEW_PID" > "$PID_FILE"
+chmod 600 "$PID_FILE"
+
+# 8. Wait for GET /health 200
+HEALTH_URL="http://127.0.0.1:$PORT/health"
+HEALTH_JSON=""
+for i in $(seq 1 30); do
+  if HEALTH_JSON="$(curl -fsS --max-time 2 "$HEALTH_URL" 2>/dev/null)"; then
+    if printf '%s' "$HEALTH_JSON" | grep -q '"ok":true'; then
+      break
+    fi
+  fi
+  HEALTH_JSON=""
+  sleep 1
+done
+
+if [ -z "$HEALTH_JSON" ]; then
+  log "ERROR: DNIS IRC daemon failed to answer 200 OK on $HEALTH_URL within 30s."
+  tail -n 30 "$DATA_DIR/logs/irc.log" >&2 || true
+  exit 1
+fi
+
+log "SUCCESS: DNIS IRC daemon is LIVE (PID $NEW_PID) at $HEALTH_URL"
+log "Health: $HEALTH_JSON"

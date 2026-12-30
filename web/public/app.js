@@ -139,7 +139,7 @@ function renderFileCard(file) {
 
 async function downloadSharedFile(file) {
   try {
-    const res = await fetch("/api/files/" + encodeURIComponent(file.id), { headers: headers() });
+    const res = await fetch("./api/files/" + encodeURIComponent(file.id), { headers: headers() });
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       throw new Error(data.message || "Download failed (" + res.status + ")");
@@ -176,7 +176,7 @@ async function uploadSharedFile(file) {
       "X-File-Name": encodeURIComponent(file.name),
       "X-Channel": encodeURIComponent(state.activeChannel)
     });
-    const res = await fetch("/api/files", { method: "POST", headers: h, body: file });
+    const res = await fetch("./api/files", { method: "POST", headers: h, body: file });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.message || "Upload failed (" + res.status + ")");
     showToast("📎 Shared " + data.file.filename + " (" + formatBytes(data.file.size) + ") — kept only for this live session unless the host saves a snapshot");
@@ -291,7 +291,7 @@ function renderMessages() {
 
 async function selectChannel(name) {
   state.activeChannel = name;
-  const data = await api("/api/channels/" + encodeURIComponent(name) + "/messages");
+  const data = await api("./api/channels/" + encodeURIComponent(name) + "/messages");
   state.messages = data.channel.messages || [];
   state.users = data.users || [];
   $("active-channel-name").textContent = data.channel.name;
@@ -305,7 +305,7 @@ async function selectChannel(name) {
 }
 
 async function refreshChannels() {
-  const data = await api("/api/channels");
+  const data = await api("./api/channels");
   state.channels = data.channels || [];
   state.users = data.users || [];
   renderChannels();
@@ -314,7 +314,7 @@ async function refreshChannels() {
 
 async function toggleReaction(messageId, emoji) {
   try {
-    await api("/api/reactions", {
+    await api("./api/reactions", {
       method: "POST",
       body: JSON.stringify({
         channel: state.activeChannel,
@@ -330,7 +330,7 @@ async function toggleReaction(messageId, emoji) {
 
 async function runModeration(action, params = {}) {
   try {
-    const res = await api("/api/host/moderate", {
+    const res = await api("./api/host/moderate", {
       method: "POST",
       body: JSON.stringify({ action, ...params })
     });
@@ -405,7 +405,7 @@ function setupEventListeners() {
     const nick = $("nick-input").value.trim();
     if (!nick) return;
     try {
-      const res = await api("/api/join", { method: "POST", body: JSON.stringify({ nick }) });
+      const res = await api("./api/join", { method: "POST", body: JSON.stringify({ nick }) });
       state.chatSession = res.session_token;
       sessionStorage.setItem("dnis-irc-chat-session", res.session_token);
       sessionStorage.setItem("dnis-irc-chat-nick", res.nick || nick);
@@ -424,7 +424,7 @@ function setupEventListeners() {
     const body = input.value.trim();
     if (!body) return;
     try {
-      await api("/api/messages", {
+      await api("./api/messages", {
         method: "POST",
         body: JSON.stringify({ channel: state.activeChannel, sender: state.nick, body })
       });
@@ -451,7 +451,7 @@ function setupEventListeners() {
       popup.classList.add("hidden");
       return;
     }
-    const data = await api("/api/emojis?q=" + encodeURIComponent(m[1]));
+    const data = await api("./api/emojis?q=" + encodeURIComponent(m[1]));
     if (!data.results || data.results.length === 0) {
       popup.classList.add("hidden");
       return;
@@ -485,7 +485,7 @@ function setupEventListeners() {
       box.classList.add("hidden");
       return;
     }
-    const data = await api("/api/search?q=" + encodeURIComponent(q));
+    const data = await api("./api/search?q=" + encodeURIComponent(q));
     box.innerHTML = "";
     if (!data.messages.length) {
       const empty = document.createElement("div");
@@ -509,7 +509,7 @@ function setupEventListeners() {
 
   $("leave-btn").addEventListener("click", async () => {
     try {
-      const res = await api("/api/part", { method: "POST", body: "{}" });
+      const res = await api("./api/part", { method: "POST", body: "{}" });
       state.chatSession = null;
       sessionStorage.removeItem("dnis-irc-chat-session");
       sessionStorage.removeItem("dnis-irc-chat-nick");
@@ -538,7 +538,7 @@ function setupEventListeners() {
   $("host-auth-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
-      const ch = await api("/api/host/challenge");
+      const ch = await api("./api/host/challenge");
       $("host-challenge-preview").textContent = "Challenge nonce: " + ch.challenge;
       const sig = $("host-signature-input").value.trim();
       let payload;
@@ -548,11 +548,11 @@ function setupEventListeners() {
       } else {
         // Local-only helper: fetch the per-boot local auto-sign token (served only to
         // same-origin loopback UI requests) and present it with the signing request.
-        const tok = await api("/api/host/local-auto-sign-token");
+        const tok = await api("./api/host/local-auto-sign-token");
         extraHeaders = { "X-Local-Auto-Sign-Token": tok.local_auto_sign_token };
         payload = { challenge: ch.challenge, use_local_root_key: true };
       }
-      const res = await api("/api/host/auth", { method: "POST", body: JSON.stringify(payload), headers: extraHeaders });
+      const res = await api("./api/host/auth", { method: "POST", body: JSON.stringify(payload), headers: extraHeaders });
       state.hostSession = res.host_session;
       state.nick = res.host_nick;
       $("nick-input").value = res.host_nick;
@@ -614,7 +614,7 @@ function setupEventListeners() {
 async function refreshModerationLists() {
   if (!state.hostSession) return;
   try {
-    const data = await api("/api/moderation-lists");
+    const data = await api("./api/moderation-lists");
     state.banned = data.banned_nicks || [];
     state.muted = data.muted_nicks || [];
   } catch {
@@ -686,12 +686,12 @@ function renderRecoveryStatus(st) {
 }
 
 async function refreshRecoveryStatus() {
-  const res = await api("/api/admin/recovery");
+  const res = await api("./api/admin/recovery");
   renderRecoveryStatus(res.status);
 }
 
 async function exportChat(format) {
-  const res = await fetch("/api/admin/export-chat?format=" + encodeURIComponent(format), { headers: headers() });
+  const res = await fetch("./api/admin/export-chat?format=" + encodeURIComponent(format), { headers: headers() });
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
     throw new Error(data.message || data.code || "Export failed");
@@ -717,7 +717,7 @@ function setupRecoveryUi() {
   $("auto-recovery-toggle").addEventListener("change", async (e) => {
     const enabled = e.target.checked;
     try {
-      const res = await api("/api/admin/auto-recovery", { method: "POST", body: JSON.stringify({ enabled }) });
+      const res = await api("./api/admin/auto-recovery", { method: "POST", body: JSON.stringify({ enabled }) });
       renderRecoveryStatus(res.status);
       await refreshChannels();
       await selectChannel(state.activeChannel);
@@ -731,14 +731,14 @@ function setupRecoveryUi() {
   });
   $("save-snapshot-btn").addEventListener("click", async () => {
     try {
-      const res = await api("/api/admin/save-snapshot", { method: "POST", body: "{}" });
+      const res = await api("./api/admin/save-snapshot", { method: "POST", body: "{}" });
       renderRecoveryStatus(res.status);
       showToast("💾 Signed chat snapshot saved to the IRC container");
     } catch (err) { showToast(err.message, true); }
   });
   $("restore-snapshot-btn").addEventListener("click", async () => {
     try {
-      const res = await api("/api/admin/restore-snapshot", { method: "POST", body: "{}" });
+      const res = await api("./api/admin/restore-snapshot", { method: "POST", body: "{}" });
       renderRecoveryStatus(res.status);
       await refreshChannels();
       await selectChannel(state.activeChannel);
@@ -752,7 +752,7 @@ function setupRecoveryUi() {
       : "Clear the saved chat-snapshot.json from the IRC container? This cannot be undone.";
     if (!window.confirm(warn)) return;
     try {
-      const res = await api("/api/admin/clear-snapshot", { method: "POST", body: "{}" });
+      const res = await api("./api/admin/clear-snapshot", { method: "POST", body: "{}" });
       renderRecoveryStatus(res.status);
       showToast(res.cleared ? "🧹 Disk snapshot cleared" : "No disk snapshot to clear");
     } catch (err) { showToast(err.message, true); }
@@ -775,7 +775,7 @@ function setConnectionPill(text, ok) {
 
 async function catchUpAfterReconnect() {
   try {
-    const identity = await api("/api/identity");
+    const identity = await api("./api/identity");
     state.identity = identity;
     if (identity.host_authenticated === false && state.hostSession) {
       // Server restarted: host sessions are gone.
@@ -791,15 +791,59 @@ async function catchUpAfterReconnect() {
   }
 }
 
+let pollTimer = null;
+let sseErrorCount = 0;
+
+function stopPollingFallback() {
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+async function pollOnce() {
+  try {
+    await refreshChannels();
+    const data = await api("./api/channels/" + encodeURIComponent(state.activeChannel) + "/messages");
+    if (Array.isArray(data.messages)) {
+      const prevLast = state.messages.length ? state.messages[state.messages.length - 1].id : null;
+      const nextLast = data.messages.length ? data.messages[data.messages.length - 1].id : null;
+      if (data.messages.length !== state.messages.length || prevLast !== nextLast) {
+        state.messages = data.messages;
+        renderMessages();
+      }
+    }
+  } catch {
+    // Keep polling quietly; connection pill already reflects fallback state.
+  }
+}
+
+function startPollingFallback() {
+  if (pollTimer) return;
+  setConnectionPill("🟡 Live (Polling)", true);
+  pollTimer = setInterval(pollOnce, 3000);
+}
+
 function connectSse() {
-  const es = new EventSource("/api/events");
-  es.onopen = () => setConnectionPill("🟢 Live SSE", true);
+  const es = new EventSource("./api/events");
+  es.onopen = () => {
+    sseErrorCount = 0;
+    stopPollingFallback();
+    setConnectionPill("🟢 Live SSE", true);
+  };
   es.addEventListener("connected", () => {
+    sseErrorCount = 0;
+    stopPollingFallback();
     setConnectionPill("🟢 Live SSE", true);
     catchUpAfterReconnect();
   });
   es.onerror = () => {
-    setConnectionPill(es.readyState === EventSource.CLOSED ? "🔴 Disconnected" : "🟠 Reconnecting…", false);
+    sseErrorCount += 1;
+    if (es.readyState === EventSource.CLOSED || sseErrorCount >= 2) {
+      startPollingFallback();
+    } else {
+      setConnectionPill("🟠 Reconnecting…", false);
+    }
   };
   es.addEventListener("message", (e) => {
     const { message } = JSON.parse(e.data);
@@ -847,7 +891,7 @@ function connectSse() {
 async function init() {
   setupEventListeners();
   setupRecoveryUi();
-  const [identity, emojiData] = await Promise.all([api("/api/identity"), api("/api/emojis")]);
+  const [identity, emojiData] = await Promise.all([api("./api/identity"), api("./api/emojis")]);
   state.identity = identity;
   state.emojiCategories = emojiData.categories || [];
   $("dnis-address").textContent = identity.certificate.address;

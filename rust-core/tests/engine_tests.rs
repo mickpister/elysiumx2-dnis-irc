@@ -253,34 +253,45 @@ fn host_moderation_lifecycle_channels_messages_ban_and_topic() {
 
 #[test]
 fn garlic_frame_padding_integrity_and_hop_decrement() {
-    let frame = GarlicFrame::seal(
+    let key = [0x42u8; 32];
+    let wrong_key = [0x24u8; 32];
+    let frame = GarlicFrame::seal_encrypted(
+        &key,
         "elysium-irc://hub.123456789abcde",
         "chat",
-        r#"{"body":"hello"}"#.to_string(),
+        r#"{"body":"hello"}"#,
         DEFAULT_GOSSIP_TTL,
         now_ms(),
     );
+    assert!(frame.encrypted);
+    assert_eq!(frame.cipher.as_deref(), Some("aes-256-gcm"));
+    assert!(frame.payload_json.is_empty());
     assert_eq!(frame.padded_size, 1024);
     assert!(frame.verify().is_ok());
+    assert_eq!(frame.open_encrypted(&key).unwrap(), r#"{"body":"hello"}"#);
+    assert!(frame.open_encrypted(&wrong_key).is_err());
 
-    let next = frame.decrement_hop().unwrap();
+    let next = frame.decrement_hop(&key).unwrap().unwrap();
     assert_eq!(next.hop_ttl, DEFAULT_GOSSIP_TTL - 1);
     assert!(next.verify().is_ok());
+    assert_eq!(next.open_encrypted(&key).unwrap(), r#"{"body":"hello"}"#);
 
     let mut tampered = frame.clone();
     tampered.payload_json = r#"{"body":"tampered"}"#.to_string();
     assert!(tampered.verify().is_err());
 
     // Large payload bumps to 4096 bucket
-    let large = GarlicFrame::seal(
+    let large = GarlicFrame::seal_encrypted(
+        &key,
         "elysium-irc://hub.123456789abcde",
         "chat",
-        "x".repeat(2000),
+        &"x".repeat(2000),
         2,
         now_ms(),
     );
     assert_eq!(large.padded_size, 4096);
     assert!(large.verify().is_ok());
+    assert_eq!(large.open_encrypted(&key).unwrap().len(), 2000);
 }
 
 #[test]

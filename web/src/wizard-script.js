@@ -613,6 +613,68 @@ export function ircContainerLayout(label, platform = "termux") {
   ];
 }
 
+
+function buildIrcManualInstructions(platform) {
+  const isPs = platform === "windows-ps";
+  const installScriptUrl = isPs
+    ? "https://raw.githubusercontent.com/mickpister/elysiumx2-dnis-irc/main/scripts/install.ps1"
+    : "https://raw.githubusercontent.com/mickpister/elysiumx2-dnis-irc/main/scripts/install.sh";
+  switch (platform) {
+    case "termux":
+      return {
+        installScriptUrl,
+        manualInstructions: [
+          "1. Open Termux (from F-Droid).",
+          "2. Run: nano install.sh",
+          "3. Paste this script, press Ctrl+O, Enter, then Ctrl+X to save.",
+          "4. Run: bash install.sh",
+          "5. Return to ElysiumX² (elysium://irc) and press Confirm Daemon."
+        ]
+      };
+    case "ish":
+      return {
+        installScriptUrl,
+        manualInstructions: [
+          "1. Open iSH Shell (Alpine).",
+          "2. Run: apk add --no-cache bash curl && vi install.sh",
+          "3. Paste this script and save (:wq).",
+          "4. Run: bash install.sh",
+          "5. Return to ElysiumX² (elysium://irc) and press Confirm Daemon."
+        ]
+      };
+    case "macos":
+      return {
+        installScriptUrl,
+        manualInstructions: [
+          "1. Open Terminal.",
+          "2. Save this script as install.sh (nano install.sh, paste, Ctrl+O, Enter, Ctrl+X).",
+          "3. Run: bash install.sh",
+          "4. Return to ElysiumX² (elysium://irc) and press Confirm Daemon."
+        ]
+      };
+    case "windows-ps":
+      return {
+        installScriptUrl,
+        manualInstructions: [
+          "1. Open Windows PowerShell.",
+          "2. Save this script as install.ps1.",
+          "3. Run: powershell -ExecutionPolicy Bypass -File .\\install.ps1",
+          "4. Return to ElysiumX² (elysium://irc) and press Confirm Daemon."
+        ]
+      };
+    default:
+      return {
+        installScriptUrl,
+        manualInstructions: [
+          "1. Open WSL2 Bash.",
+          "2. Run: nano install.sh, paste this script, press Ctrl+O, Enter, Ctrl+X.",
+          "3. Run: bash install.sh",
+          "4. Return to ElysiumX² (elysium://irc) and press Confirm Daemon."
+        ]
+      };
+  }
+}
+
 export function generateIrcWizardCompleteScript(params = {}) {
   const n = normalize(params);
   const info = PLATFORM_INFO[n.platform];
@@ -632,7 +694,8 @@ export function generateIrcWizardCompleteScript(params = {}) {
       (n.platform === "windows-ps" ? "%USERPROFILE%\\" + IRC_CONTAINER_ROOT_DIRNAME + "\\" : "~/" + IRC_CONTAINER_ROOT_DIRNAME + "/") + n.label,
     containerLayout: ircContainerLayout(n.label, n.platform),
     preparationNotice: IRC_PREPARATION_NOTICE,
-    securityWarning: IRC_CLIPBOARD_SECURITY_WARNING
+    securityWarning: IRC_CLIPBOARD_SECURITY_WARNING,
+    ...buildIrcManualInstructions(n.platform)
   };
 }
 
